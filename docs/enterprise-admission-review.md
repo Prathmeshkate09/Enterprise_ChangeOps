@@ -70,9 +70,29 @@ session cookies, real emails or credentials into the repository/context log.
 | Inspect Access audit | Positive actions and rejected API access; no invitation/session plaintext | Pending |
 | Review desktop and narrow/mobile screens | Readable content, visible focus, usable forms/tables | Pending |
 
-Roles for requesting and approving changes are recorded, but their workflow routes are
-not enabled yet. This slice cannot pass E1's end-to-end two-person workflow approval
-gate until those routes propagate verified actor/membership to the workflow and tool gateway.
+### Organization workflow approvals
+
+An active requester submits an existing exact plan for review. A different active
+approver from the same organization can approve, reject, or request changes using
+an MFA-authenticated session. A revised plan needs a new review request. The gateway
+checks both memberships in Firestore when deciding and before reserving a sandbox
+write. The approval version and plan hash must match. The decision and its audit
+record and workflow callback are stored together.
+
+Enable the server-side `ENTERPRISE_APPROVALS_ENABLED` flag in Control Tower and
+configure a dedicated `ENTERPRISE_APPROVAL_SECRET` (at least 32 bytes) on the
+Control API and Tool Gateway. Keep it in server secret storage and use the existing
+private service authentication between services. The services must use the same
+Firestore database. Configure the gateway's workflow callback before enabling
+approvals. The application uses the authenticated session to resolve the actor.
+
+Run `scripts/e1_approval_scenario.py --project <fresh-demo-e1-project>` against the
+local Docker stack. Set `CHANGEOPS_FIRESTORE_PROJECT` to that project for the Compose
+services, `FIRESTORE_EMULATOR_HOST` to `127.0.0.1:8085` for the script, and pass the
+same disposable approval secret to the gateway and script. The scenario injects
+synthetic sessions into the real Control API factory and uses Docker Firestore,
+Pub/Sub, the Tool Gateway, the workflow coordinator, and the sandbox systems.
+Managed sign-in, MFA enrollment and revocation still need a private staging review.
 
 ## Implemented data and trust boundaries
 

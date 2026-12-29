@@ -62,6 +62,36 @@ export type AccessAudit = {
   occurred_at: string;
 };
 
+export type OrganizationApproval = {
+  approval_id: string;
+  plan_hash: string;
+  plan_version: number;
+  environment: string;
+  status: string;
+  review_requested_by: string | null;
+  expires_at: string;
+  version: number;
+};
+
+export type OrganizationApprovalReview = {
+  approval: OrganizationApproval;
+  current: boolean;
+  plan: {
+    summary: string;
+    steps: {
+      step_id: string;
+      order: number;
+      tool_name: string;
+      resource: string;
+      arguments: Record<string, unknown>;
+    }[];
+  };
+};
+
+export function organizationApprovalsEnabled(): boolean {
+  return process.env.ENTERPRISE_APPROVALS_ENABLED === "true";
+}
+
 export function enterpriseEnabled(): boolean {
   const value = process.env.ENTERPRISE_ACCESS_ENABLED;
   if (value !== undefined && value !== "true" && value !== "false") {

@@ -4,11 +4,14 @@ from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import JsonValue
 from starlette.concurrency import run_in_threadpool
 
+from control_api.admission.approvals import OrganizationApprovalClient
 from control_api.admission.identity import IdentityProvider
 from control_api.admission.models import (
     AccessView,
+    ApprovalReviewRequest,
     Identifier,
     Identity,
     InvitationCreate,
@@ -19,6 +22,7 @@ from control_api.admission.models import (
     OrganizationCreate,
     SessionCreate,
     StatusUpdate,
+    WorkflowDecisionRequest,
     Workspace,
 )
 from control_api.admission.service import AdmissionService
@@ -26,7 +30,11 @@ from control_api.admission.store import Document
 from control_api.errors import ControlApiError
 
 
-def build_admission_router(service: AdmissionService, provider: IdentityProvider) -> APIRouter:
+def build_admission_router(
+    service: AdmissionService,
+    provider: IdentityProvider,
+    approvals: OrganizationApprovalClient | None,
+) -> APIRouter:
     router = APIRouter(prefix="/v1/access", tags=["enterprise access"])
 
     async def identity(
@@ -60,6 +68,55 @@ def build_admission_router(service: AdmissionService, provider: IdentityProvider
         organization_id: str, actor: Annotated[Identity, Depends(identity)]
     ) -> Workspace:
         return await run_in_threadpool(service.workspace, actor, organization_id)
+
+    if approvals is not None:
+        gateway = approvals
+
+        @router.get("/organizations/{organization_id}/approvals")
+        async def organization_approvals(
+            organization_id: Identifier,
+            actor: Annotated[Identity, Depends(identity)],
+        ) -> dict[str, JsonValue]:
+            await run_in_threadpool(service.workspace, actor, organization_id)
+            return await gateway.call(actor, f"{organization_id}/approvals")
+
+        @router.get("/organizations/{organization_id}/approvals/{approval_id}")
+        async def organization_approval(
+            organization_id: Identifier,
+            approval_id: Identifier,
+            actor: Annotated[Identity, Depends(identity)],
+        ) -> dict[str, JsonValue]:
+            await run_in_threadpool(service.workspace, actor, organization_id)
+            return await gateway.call(actor, f"{organization_id}/approvals/{approval_id}")
+
+        @router.post("/organizations/{organization_id}/approvals/{approval_id}/request-review")
+        async def request_review(
+            organization_id: Identifier,
+            approval_id: Identifier,
+            body: ApprovalReviewRequest,
+            actor: Annotated[Identity, Depends(identity)],
+        ) -> dict[str, JsonValue]:
+            await run_in_threadpool(service.workspace, actor, organization_id)
+            return await gateway.call(
+                actor,
+                f"{organization_id}/approvals/{approval_id}/request-review",
+                body=body.model_dump(mode="json"),
+            )
+
+        @router.post("/organizations/{organization_id}/approvals/{approval_id}/decision")
+        async def approval_decision(
+            organization_id: Identifier,
+            approval_id: Identifier,
+            body: WorkflowDecisionRequest,
+            actor: Annotated[Identity, Depends(identity)],
+        ) -> dict[str, JsonValue]:
+            await run_in_threadpool(service.workspace, actor, organization_id)
+            return await gateway.call(
+                actor,
+                f"{organization_id}/approvals/{approval_id}/decision",
+                body=body.model_dump(mode="json", exclude={"decision"}),
+                decision=body.decision.value,
+            )
 
     @router.post("/invitations/redeem", response_model=AccessView)
     async def redeem(

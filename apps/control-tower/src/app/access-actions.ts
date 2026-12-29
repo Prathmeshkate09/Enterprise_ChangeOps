@@ -7,8 +7,10 @@ import { redirect } from "next/navigation";
 import {
   accessErrorMessage,
   accessRequest,
+  organizationApprovalsEnabled,
   requireAccess,
   requireAdmin,
+  requireWorkspace,
   SESSION_COOKIE,
   trustedApplicationOrigin,
 } from "@/lib/enterprise-access";
@@ -204,6 +206,38 @@ export async function updateMembership(
     );
     revalidatePath(`/admin/organizations/${organizationId}/members`);
     return { message: "Membership updated. New requests use the updated access.", ok: true };
+  } catch (error) {
+    return { message: accessErrorMessage(error) };
+  }
+}
+
+export async function submitWorkflowApproval(
+  _state: FormResult,
+  form: FormData,
+): Promise<FormResult> {
+  await checkOrigin();
+  if (!organizationApprovalsEnabled()) return { message: "Approvals are unavailable." };
+  const organizationId = encodeURIComponent(field(form, "organizationId"));
+  const approvalId = encodeURIComponent(field(form, "approvalId"));
+  await requireWorkspace(organizationId);
+  const review = field(form, "operation") === "review";
+  const scope = {
+    expected_version: Number(field(form, "version")),
+    plan_hash: field(form, "planHash"),
+  };
+  try {
+    const path = `/organizations/${organizationId}/approvals/${approvalId}`;
+    await accessRequest(`${path}/${review ? "request-review" : "decision"}`, {
+      method: "POST",
+      body: review ? scope : {
+        ...scope,
+        decision: field(form, "decision"),
+        comment: field(form, "comment"),
+      },
+    });
+    revalidatePath(`/org/${organizationId}/approvals`);
+    revalidatePath(`/org/${organizationId}/approvals/${approvalId}`);
+    return { message: review ? "Review requested." : "Decision recorded.", ok: true };
   } catch (error) {
     return { message: accessErrorMessage(error) };
   }

@@ -8,6 +8,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from changeops_persistence.admission import member_path as member_path
+from changeops_persistence.admission import user_key as user_key
+from changeops_persistence.admission import user_path
+
 from control_api.admission.models import (
     AccessView,
     AdmissionAudit,
@@ -28,18 +32,6 @@ from control_api.errors import ControlApiError
 
 def denied() -> ControlApiError:
     return ControlApiError("access_denied", "Access has not been granted for this operation.", 403)
-
-
-def user_key(subject: str) -> str:
-    return hashlib.sha256(subject.encode()).hexdigest()
-
-
-def user_path(subject: str) -> str:
-    return f"admission_users/{user_key(subject)}"
-
-
-def member_path(organization_id: str, subject: str) -> str:
-    return f"admission_organizations/{organization_id}/members/{user_key(subject)}"
 
 
 def read_user(tx: Transaction, subject: str) -> User | None:

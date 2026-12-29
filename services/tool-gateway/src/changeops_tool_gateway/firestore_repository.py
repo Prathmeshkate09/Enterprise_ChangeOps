@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
 from changeops_contracts import (
+    ActorType,
     Approval,
     AuditEvent,
+    AuditStatus,
+    ChangeRecord,
     PolicyDecision,
     RemediationPlan,
     ToolIntent,
     UserRole,
+    WorkflowState,
     calculate_plan_hash,
     sha256_digest,
 )
+from changeops_persistence.admission import Role, active_membership, is_organization_id
+from google.api_core.exceptions import Aborted
 from google.cloud import firestore
 from google.cloud.firestore_v1 import Client, FieldFilter
 from google.cloud.firestore_v1.base_document import DocumentSnapshot
@@ -165,6 +172,133 @@ class FirestoreGovernanceRepository:
         )
         return tuple(_from_snapshot(snapshot, ApprovalRequestRecord) for snapshot in query.stream())
 
+    def _require_member(
+        self, transaction: Any, tenant_id: str, subject: str, role: Role | None = None
+    ) -> None:
+        def read(path: str) -> dict[str, Any] | None:
+            return self._client.document(path).get(transaction=transaction).to_dict()
+
+        member = active_membership(read, tenant_id, subject)
+        if member is None or (role is not None and member.role is not role):
+            raise AuthorizationError(
+                "An active organization membership with the required role is needed."
+            )
+
+    def require_member(self, tenant_id: str, subject: str) -> None:
+        @firestore.transactional
+        def check(transaction: Any) -> None:
+            self._require_member(transaction, tenant_id, subject)
+
+        check(self._client.transaction(read_only=True))
+
+    def _approval_for_update(
+        self, transaction: Any, tenant_id: str, approval_id: str
+    ) -> tuple[ApprovalRequestRecord, Any, Any]:
+        index = self._approval_index_reference(tenant_id, approval_id)
+        indexed = index.get(transaction=transaction)
+        if not indexed.exists:
+            raise GatewayNotFoundError("approval")
+        record = _from_snapshot(indexed, ApprovalRequestRecord)
+        if record.tenant_id != tenant_id or record.approval_id != approval_id:
+            raise RuntimeError("Approval index scope does not match its key.")
+        reference = self._approval_reference(tenant_id, record.change_id, approval_id)
+        stored = reference.get(transaction=transaction)
+        if not stored.exists or _from_snapshot(stored, ApprovalRequestRecord) != record:
+            raise RuntimeError("Approval index diverged from the authoritative record.")
+        return record, reference, index
+
+    def _require_current_plan(self, transaction: Any, approval: ApprovalRequestRecord) -> None:
+        snapshot = self._change_reference(approval.tenant_id, approval.change_id).get(
+            transaction=transaction
+        )
+        if not snapshot.exists:
+            raise GatewayNotFoundError("change")
+        change = _from_snapshot(snapshot, ChangeRecord)
+        if (
+            change.tenant_id != approval.tenant_id
+            or change.change_id != approval.change_id
+            or change.status is not WorkflowState.AWAITING_APPROVAL
+            or change.plan_hash != approval.plan_hash
+            or change.plan_version != approval.plan_version
+            or change.environment != approval.environment
+        ):
+            raise GatewayConflictError("The change is no longer awaiting this exact plan.")
+
+    def request_review(
+        self,
+        *,
+        tenant_id: str,
+        approval_id: str,
+        subject: str,
+        expected_version: int,
+        plan_hash: str,
+        now: datetime,
+    ) -> ApprovalRequestRecord:
+        @firestore.transactional
+        def request(transaction: Any) -> ApprovalRequestRecord:
+            self._require_member(transaction, tenant_id, subject, Role.REQUESTER)
+            record, reference, index = self._approval_for_update(
+                transaction, tenant_id, approval_id
+            )
+            self._require_current_plan(transaction, record)
+            if (
+                record.status is not ApprovalRequestStatus.PENDING
+                or record.expires_at <= now
+                or record.plan_hash != plan_hash
+            ):
+                raise GatewayConflictError("The requested plan is stale or expired.")
+            if record.review_requested_by == subject and record.version == expected_version + 1:
+                return record
+            if record.review_requested_by is not None or record.version != expected_version:
+                raise GatewayConflictError("Review was already requested or the version is stale.")
+            updated = record.model_copy(
+                update={"review_requested_by": subject, "version": record.version + 1}
+            )
+            document = _approval_document(updated, server_requested_at=False)
+            transaction.set(reference, document)
+            transaction.set(index, document)
+            audit = AuditEvent(
+                audit_event_id=f"audit_review_{callback_key(tenant_id, approval_id)}",
+                tenant_id=tenant_id,
+                change_id=record.change_id,
+                trace_id=f"approval:{approval_id}",
+                event_type="APPROVAL_REVIEW_REQUESTED",
+                actor_type=ActorType.USER,
+                actor_id=subject,
+                resource=f"approvals/{approval_id}",
+                action="request_review",
+                input_hash=plan_hash,
+                output_hash=sha256_digest(updated),
+                status=AuditStatus.SUCCESS,
+                redacted_summary="Organization member requested exact-plan review.",
+                created_at=now,
+            )
+            self._write_approval_audit(transaction, audit)
+            return updated
+
+        return self._run_approval_transaction(request)
+
+    def _write_approval_audit(self, transaction: Any, audit: AuditEvent) -> None:
+        document = audit.model_dump(mode="json")
+        document["created_at"] = firestore.SERVER_TIMESTAMP
+        transaction.create(
+            self._audit_reference(audit.tenant_id, audit.change_id, audit.audit_event_id), document
+        )
+        transaction.create(
+            self._audit_index_reference(audit.tenant_id, audit.audit_event_id), document
+        )
+
+    def _run_approval_transaction(
+        self, operation: Callable[[Any], ApprovalRequestRecord]
+    ) -> ApprovalRequestRecord:
+        try:
+            return operation(self._client.transaction())
+        except ValueError as error:
+            # The SDK wraps exhausted transaction retries in ValueError.
+            if isinstance(error.__cause__, Aborted):
+                raise error.__cause__ from error
+            raise
+
     def decide_approval(
         self,
         *,
@@ -177,23 +311,31 @@ class FirestoreGovernanceRepository:
         comment: str,
         decided_at: datetime,
         enqueue_callback: bool,
+        enterprise_plan_hash: str | None = None,
     ) -> ApprovalRequestRecord:
-        index_reference = self._approval_index_reference(tenant_id, approval_id)
-        transaction = self._client.transaction()
-
         @firestore.transactional
         def decide(active_transaction: Any) -> ApprovalRequestRecord:
-            index_snapshot = index_reference.get(transaction=active_transaction)
-            if not index_snapshot.exists:
-                raise GatewayNotFoundError("approval")
-            indexed = _from_snapshot(index_snapshot, ApprovalRequestRecord)
-            reference = self._approval_reference(tenant_id, indexed.change_id, approval_id)
-            snapshot = reference.get(transaction=active_transaction)
-            if not snapshot.exists:
-                raise RuntimeError("Approval index points to a missing authoritative record.")
-            current = _from_snapshot(snapshot, ApprovalRequestRecord)
-            if current != indexed:
-                raise RuntimeError("Approval index diverged from the authoritative record.")
+            current, reference, index_reference = self._approval_for_update(
+                active_transaction, tenant_id, approval_id
+            )
+            if is_organization_id(tenant_id) or current.review_requested_by is not None:
+                if enterprise_plan_hash is None:
+                    raise AuthorizationError(
+                        "Organization approvals require a verified member decision."
+                    )
+                self._require_member(active_transaction, tenant_id, decided_by, Role.APPROVER)
+                if current.plan_hash != enterprise_plan_hash:
+                    raise GatewayConflictError("Approval does not match the selected plan.")
+                requester = current.review_requested_by
+                if requester is None:
+                    raise GatewayConflictError(
+                        "An organization requester must submit the plan for review."
+                    )
+                if requester == decided_by:
+                    raise AuthorizationError("A requester cannot decide their own plan.")
+                self._require_member(active_transaction, tenant_id, requester, Role.REQUESTER)
+                if current.status is ApprovalRequestStatus.PENDING:
+                    self._require_current_plan(active_transaction, current)
             if current.status is not ApprovalRequestStatus.PENDING:
                 if same_approval_decision(
                     current=current,
@@ -240,17 +382,7 @@ class FirestoreGovernanceRepository:
                     self._callback_reference(tenant_id, approval_id),
                     self._callback_document(ApprovalDelivery(decision=updated, due_at=decided_at)),
                 )
-            audit = decision_audit(updated)
-            audit_document = audit.model_dump(mode="json")
-            audit_document["created_at"] = firestore.SERVER_TIMESTAMP
-            active_transaction.create(
-                self._audit_reference(audit.tenant_id, audit.change_id, audit.audit_event_id),
-                audit_document,
-            )
-            active_transaction.create(
-                self._audit_index_reference(audit.tenant_id, audit.audit_event_id),
-                audit_document,
-            )
+            self._write_approval_audit(active_transaction, decision_audit(updated))
             active_transaction.set(
                 reference,
                 _approval_document(updated, server_requested_at=False),
@@ -261,7 +393,7 @@ class FirestoreGovernanceRepository:
             )
             return updated
 
-        return cast(ApprovalRequestRecord, decide(transaction))
+        return self._run_approval_transaction(decide)
 
     def list_due_callbacks(self, now: datetime, *, limit: int) -> tuple[ApprovalDelivery, ...]:
         jobs = (
@@ -371,9 +503,8 @@ class FirestoreGovernanceRepository:
                 approval_snapshot = approval_reference.get(transaction=active_transaction)
                 if not approval_snapshot.exists:
                     raise ApprovalRequiredError
-                current_approval = _from_snapshot(
-                    approval_snapshot, ApprovalRequestRecord
-                ).as_approval()
+                approval_record = _from_snapshot(approval_snapshot, ApprovalRequestRecord)
+                current_approval = approval_record.as_approval()
                 if (
                     current_approval is None
                     or current_approval != approval
@@ -382,6 +513,20 @@ class FirestoreGovernanceRepository:
                     or current_approval.plan_hash != intent.plan_hash
                 ):
                     raise ApprovalRequiredError
+                if is_organization_id(intent.tenant_id):
+                    requester = approval_record.review_requested_by
+                    approver = approval_record.decided_by
+                    if requester is None or approver is None or requester == approver:
+                        raise ApprovalRequiredError
+                    self._require_member(
+                        active_transaction,
+                        intent.tenant_id,
+                        requester,
+                        Role.REQUESTER,
+                    )
+                    self._require_member(
+                        active_transaction, intent.tenant_id, approver, Role.APPROVER
+                    )
             if existing_snapshot.exists:
                 existing = _from_snapshot(existing_snapshot, ToolExecutionRecord)
                 if existing.input_hash != input_hash:

@@ -21,7 +21,8 @@ from changeops_persistence import (
     FirestoreChangeStateRepository,
     InMemoryChangeStateRepository,
 )
-from fastapi import FastAPI, Header, Query, Request
+from changeops_persistence.admission import is_organization_id
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from changeops_workflow_coordinator.clients import FleetClient, GatewayClient, SandboxClient
@@ -209,6 +210,8 @@ def create_app(
         change_id: Annotated[str, Query(min_length=1, max_length=512)],
         tenant_id: Annotated[str, Header(alias="X-Tenant-ID", min_length=1, max_length=128)],
     ) -> WorkflowExecutionRecord:
+        if is_organization_id(tenant_id):
+            raise HTTPException(status_code=403, detail="Use the organization access API.")
         return await asyncio.to_thread(workflows.get, tenant_id, change_id, workflow_execution_id)
 
     @app.get("/v1/dead-letters", response_model=DeadLetterListResponse, tags=["workflows"])
@@ -216,6 +219,8 @@ def create_app(
         tenant_id: Annotated[str, Header(alias="X-Tenant-ID", min_length=1, max_length=128)],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
     ) -> DeadLetterListResponse:
+        if is_organization_id(tenant_id):
+            raise HTTPException(status_code=403, detail="Use the organization access API.")
         items = await asyncio.to_thread(workflows.list_dead_letters, tenant_id, limit=limit)
         return DeadLetterListResponse(items=items, count=len(items))
 

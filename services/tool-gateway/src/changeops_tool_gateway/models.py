@@ -66,6 +66,24 @@ class ApprovalDecisionRequest(GatewayModel):
     comment: NonEmptyStr
 
 
+class ReviewRequest(GatewayModel):
+    expected_version: int = Field(ge=1)
+    plan_hash: Sha256Digest
+
+
+class EnterpriseApprovalDecisionRequest(ReviewRequest):
+    comment: NonEmptyStr
+
+
+class MemberReviewRequest(ReviewRequest):
+    subject: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class MemberDecisionRequest(EnterpriseApprovalDecisionRequest):
+    subject: Annotated[str, Field(min_length=1, max_length=128)]
+    mfa: bool
+
+
 class ApprovalRequestRecord(GatewayModel):
     approval_id: NonEmptyStr
     tenant_id: NonEmptyStr
@@ -77,6 +95,7 @@ class ApprovalRequestRecord(GatewayModel):
     scope: tuple[NonEmptyStr, ...] = Field(min_length=1)
     status: ApprovalRequestStatus
     requested_by: NonEmptyStr
+    review_requested_by: NonEmptyStr | None = None
     requested_at: AwareDatetime
     expires_at: AwareDatetime
     decided_by: NonEmptyStr | None = None
@@ -127,6 +146,12 @@ class ApprovalRequestRecord(GatewayModel):
 class ApprovalListResponse(GatewayModel):
     items: tuple[ApprovalRequestRecord, ...]
     count: int = Field(ge=0)
+
+
+class ApprovalReview(GatewayModel):
+    approval: ApprovalRequestRecord
+    plan: RemediationPlan
+    current: bool
 
 
 class GatewayExecutionRequest(GatewayModel):

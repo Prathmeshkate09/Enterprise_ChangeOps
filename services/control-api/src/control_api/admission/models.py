@@ -5,51 +5,21 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from changeops_persistence.admission import AdmissionModel as Model
+from changeops_persistence.admission import Identifier as Identifier
+from changeops_persistence.admission import Membership as Membership
+from changeops_persistence.admission import Organization as Organization
+from changeops_persistence.admission import Role as Role
+from changeops_persistence.admission import User as User
+from pydantic import AwareDatetime, Field
 
-Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")]
 Email = Annotated[str, Field(min_length=3, max_length=254, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")]
-
-
-class Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
-
-
-class Role(StrEnum):
-    ORGANIZATION_ADMIN = "organization_admin"
-    REQUESTER = "requester"
-    APPROVER = "approver"
-    AUDITOR = "auditor"
 
 
 class Identity(Model):
     subject: Annotated[str, Field(min_length=1, max_length=128)]
     email: Email
     mfa: bool = False
-
-
-class User(Model):
-    subject: str
-    active: bool = True
-    platform_admin: bool = False
-    owner: bool = False
-    organization_ids: tuple[Identifier, ...] = Field(default=(), max_length=50)
-    version: int = Field(default=1, ge=1)
-
-
-class Organization(Model):
-    organization_id: Identifier
-    name: Annotated[str, Field(min_length=2, max_length=120)]
-    active: bool = True
-    version: int = Field(default=1, ge=1)
-
-
-class Membership(Model):
-    subject: str
-    organization_id: Identifier
-    role: Role
-    active: bool = True
-    version: int = Field(default=1, ge=1)
 
 
 class Invitation(Model):
@@ -93,6 +63,22 @@ class MembershipUpdate(StatusUpdate):
 
 class SessionCreate(Model):
     id_token: Annotated[str, Field(min_length=1, max_length=16384)]
+
+
+class ApprovalReviewRequest(Model):
+    expected_version: int = Field(ge=1)
+    plan_hash: Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
+
+
+class WorkflowDecision(StrEnum):
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+
+
+class WorkflowDecisionRequest(ApprovalReviewRequest):
+    decision: WorkflowDecision
+    comment: Annotated[str, Field(min_length=1, max_length=512)]
 
 
 class Workspace(Model):

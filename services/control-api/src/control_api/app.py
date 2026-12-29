@@ -34,6 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response as StarletteResponse
 
+from control_api.admission.approvals import OrganizationApprovalClient
 from control_api.admission.identity import GoogleIdentityProvider, IdentityProvider
 from control_api.admission.routes import build_admission_router
 from control_api.admission.service import AdmissionService
@@ -263,7 +264,12 @@ def create_app(
         identity_provider = identity_provider or GoogleIdentityProvider(
             resolved_settings.identity_platform_project or ""
         )
-        app.include_router(build_admission_router(admission_service, identity_provider))
+        approvals = (
+            OrganizationApprovalClient(resolved_settings)
+            if resolved_settings.enterprise_approval_secret is not None
+            else None
+        )
+        app.include_router(build_admission_router(admission_service, identity_provider, approvals))
     else:
         # Legacy header-based sandbox routes are never mounted in enterprise mode.
         # Workflow capabilities will be exposed through membership-authorized routes in E2-E4.

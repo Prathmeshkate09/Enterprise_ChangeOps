@@ -13,6 +13,7 @@ dependencies = [
     "changeops-persistence",
     "fastapi>=0.141.1,<0.142",
     "firebase-admin>=7,<8",
+    "httpx>=0.28.1,<0.29",
     "uvicorn>=0.35.0,<0.36",
 ]
 

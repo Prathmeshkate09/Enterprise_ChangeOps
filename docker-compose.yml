@@ -82,7 +82,7 @@ services:
       CONTROL_API_PORT: "8000"
       FIRESTORE_DATABASE: "(default)"
       FIRESTORE_EMULATOR_HOST: firestore-emulator:8080
-      GOOGLE_CLOUD_PROJECT: changeops-local
+      GOOGLE_CLOUD_PROJECT: ${CHANGEOPS_FIRESTORE_PROJECT:-changeops-local}
       PERSISTENCE_BACKEND: firestore
       PRODUCTION_WRITES_ENABLED: "false"
     ports:
@@ -252,6 +252,7 @@ services:
       APP_REGION: local
       TOOL_GATEWAY_HOST: 0.0.0.0
       TOOL_GATEWAY_PORT: "8300"
+      ENTERPRISE_APPROVAL_SECRET: ${ENTERPRISE_APPROVAL_SECRET:-}
       TOOL_GATEWAY_AUTH_SECRET: ${TOOL_GATEWAY_AUTH_SECRET:-local-changeops-tool-gateway-secret-2026}
       AUTH_AUDIENCE: enterprise-changeops-tool-gateway
       WORKFLOW_CALLBACK_URL: http://workflow-coordinator:8500/internal/v1/approval-callbacks
@@ -261,7 +262,7 @@ services:
       SUPPORT_BASE_URL: http://support-sandbox:8080
       FIRESTORE_DATABASE: "(default)"
       FIRESTORE_EMULATOR_HOST: firestore-emulator:8080
-      GOOGLE_CLOUD_PROJECT: changeops-local
+      GOOGLE_CLOUD_PROJECT: ${CHANGEOPS_FIRESTORE_PROJECT:-changeops-local}
       PERSISTENCE_BACKEND: firestore
       PRODUCTION_WRITES_ENABLED: "false"
     ports:
@@ -300,7 +301,7 @@ services:
       EVENT_GATEWAY_WEBHOOK_SECRET: ${EVENT_GATEWAY_WEBHOOK_SECRET:-local-changeops-event-webhook-secret-2026}
       FIRESTORE_DATABASE: "(default)"
       FIRESTORE_EMULATOR_HOST: firestore-emulator:8080
-      GOOGLE_CLOUD_PROJECT: changeops-local
+      GOOGLE_CLOUD_PROJECT: ${CHANGEOPS_FIRESTORE_PROJECT:-changeops-local}
       PERSISTENCE_BACKEND: firestore
       PRODUCTION_WRITES_ENABLED: "false"
       PUBSUB_EMULATOR_HOST: pubsub-emulator:8085
@@ -343,7 +344,7 @@ services:
       SUPPORT_BASE_URL: http://support-sandbox:8080
       FIRESTORE_DATABASE: "(default)"
       FIRESTORE_EMULATOR_HOST: firestore-emulator:8080
-      GOOGLE_CLOUD_PROJECT: changeops-local
+      GOOGLE_CLOUD_PROJECT: ${CHANGEOPS_FIRESTORE_PROJECT:-changeops-local}
       PERSISTENCE_BACKEND: firestore
       PRODUCTION_WRITES_ENABLED: "false"
       PUBSUB_EMULATOR_HOST: pubsub-emulator:8085

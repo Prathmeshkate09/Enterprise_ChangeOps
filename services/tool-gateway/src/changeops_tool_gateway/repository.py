@@ -89,7 +89,16 @@ def finish_delivery(
 def same_approval_request(current: ApprovalRequestRecord, candidate: ApprovalRequestRecord) -> bool:
     """Compare the immutable approval scope while ignoring server creation time."""
 
-    ignored = {"requested_at"}
+    ignored = {
+        "requested_at",
+        "review_requested_by",
+        "status",
+        "decided_by",
+        "decided_by_roles",
+        "decided_at",
+        "comment",
+        "version",
+    }
     return current.model_dump(mode="python", exclude=ignored) == candidate.model_dump(
         mode="python", exclude=ignored
     )
@@ -142,6 +151,7 @@ class GovernanceRepository(Protocol):
         comment: str,
         decided_at: datetime,
         enqueue_callback: bool,
+        enterprise_plan_hash: str | None = None,
     ) -> ApprovalRequestRecord: ...
 
     def list_due_callbacks(self, now: datetime, *, limit: int) -> tuple[ApprovalDelivery, ...]: ...
@@ -263,7 +273,10 @@ class InMemoryGovernanceRepository:
         comment: str,
         decided_at: datetime,
         enqueue_callback: bool,
+        enterprise_plan_hash: str | None = None,
     ) -> ApprovalRequestRecord:
+        if enterprise_plan_hash is not None:
+            raise AuthorizationError("Organization approvals require Firestore.")
         with self._lock:
             current = self.get_approval_request(tenant_id, approval_id)
             if current.status is not ApprovalRequestStatus.PENDING:

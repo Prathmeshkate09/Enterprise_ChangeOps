@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { requireWorkspace } from "@/lib/enterprise-access";
+import { organizationApprovalsEnabled, requireWorkspace } from "@/lib/enterprise-access";
 import { WorkspaceShell } from "@/app/ui/workspace-shell";
 
 export const dynamic = "force-dynamic";
@@ -19,6 +19,9 @@ export default async function OrganizationLayout({
       subtitle="Enterprise workspace"
       links={[
         { href: `/org/${orgId}/overview`, label: "Overview" },
+        ...(organizationApprovalsEnabled()
+          ? [{ href: `/org/${orgId}/approvals`, label: "Approvals" }]
+          : []),
         { href: `/org/${orgId}/settings`, label: "Access & settings" },
       ]}
     >

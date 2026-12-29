@@ -234,6 +234,12 @@
   overflow-wrap: anywhere;
   user-select: all;
 }
+.approval-details {
+  overflow-wrap: anywhere;
+}
+.approval-details pre {
+  white-space: pre-wrap;
+}
 .workspace-shell {
   display: grid;
   grid-template-columns: 15.5rem minmax(0, 1fr);

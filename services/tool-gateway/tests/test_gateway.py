@@ -2,12 +2,25 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
 from typing import Any
 from uuid import uuid4
 
 import httpx
 import pytest
 from changeops_contracts import ChangeEnvironment, UserRole, calculate_plan_hash
+from changeops_core import Settings
+from changeops_persistence import FirestoreChangeStateRepository
+from changeops_persistence.admission import (
+    Membership,
+    Organization,
+    Role,
+    User,
+    member_path,
+    organization_path,
+    user_path,
+)
+from changeops_tool_gateway.app import create_app
 from changeops_tool_gateway.callback import HttpApprovalCallbackNotifier
 from changeops_tool_gateway.errors import ApprovalCallbackDeliveryError
 from changeops_tool_gateway.firestore_repository import FirestoreGovernanceRepository
@@ -16,9 +29,104 @@ from fastapi.testclient import TestClient
 from google.auth.credentials import AnonymousCredentials
 from google.cloud.firestore_v1 import Client
 
-from conftest import approve_and_start, authorization, build_intent
+from conftest import (
+    RecordingCallbackNotifier,
+    approve_and_start,
+    authorization,
+    build_change,
+    build_intent,
+    build_plan,
+)
 
 CALLBACK_TEST_KEY_MATERIAL = "phase6-callback-test-key-material-32bytes"
+
+
+@pytest.mark.firestore
+def test_firestore_approval_requires_live_membership_and_distinct_requester() -> None:
+    project = f"demo-member-approval-{uuid4().hex[:8]}"
+    client = Client(project=project, credentials=AnonymousCredentials())
+    governance = FirestoreGovernanceRepository(client)
+    changes = FirestoreChangeStateRepository(client)
+    org = Organization(organization_id=f"org_{uuid4().hex}", name="Approval test")
+    requester = Membership(
+        subject="requester", organization_id=org.organization_id, role=Role.REQUESTER
+    )
+    approver = Membership(
+        subject="approver", organization_id=org.organization_id, role=Role.APPROVER
+    )
+    client.document(organization_path(org.organization_id)).create(org.model_dump(mode="json"))
+    for member in (requester, approver):
+        user = User(subject=member.subject, organization_ids=(org.organization_id,))
+        client.document(user_path(member.subject)).create(user.model_dump(mode="json"))
+        client.document(member_path(org.organization_id, member.subject)).create(
+            member.model_dump(mode="json")
+        )
+
+    plan = build_plan().model_copy(update={"tenant_id": org.organization_id})
+    changes.add(build_change(plan))
+    now = datetime.now(UTC)
+    approval = ApprovalRequestRecord(
+        approval_id="approval_membership",
+        tenant_id=org.organization_id,
+        change_id=plan.change_id,
+        plan_id=plan.plan_id,
+        plan_hash=calculate_plan_hash(plan),
+        plan_version=plan.version,
+        scope=("step_crm",),
+        environment=ChangeEnvironment.SANDBOX,
+        status=ApprovalRequestStatus.PENDING,
+        requested_by="workflow-coordinator",
+        requested_at=now,
+        expires_at=now + timedelta(minutes=30),
+        version=1,
+    )
+    governance.create_approval_request(record=approval, plan=plan)
+    secret = token_urlsafe(32)
+    app = create_app(
+        settings=Settings.model_validate(
+            {
+                "PERSISTENCE_BACKEND": "firestore",
+                "GOOGLE_CLOUD_PROJECT": project,
+                "ENTERPRISE_APPROVAL_SECRET": secret,
+                "TOOL_GATEWAY_AUTH_SECRET": token_urlsafe(32),
+                "AUTH_AUDIENCE": "test-tool-gateway",
+            }
+        ),
+        change_repository=changes,
+        governance_repository=governance,
+        approval_callback_notifier=RecordingCallbackNotifier(),
+    )
+    path = f"/internal/v1/organizations/{org.organization_id}/approvals/{approval.approval_id}"
+    headers = {"X-Enterprise-Approval-Secret": secret}
+    review = {"subject": requester.subject, "expected_version": 1, "plan_hash": approval.plan_hash}
+    decision = {**review, "expected_version": 2, "mfa": True, "comment": "Reviewed exact plan"}
+    with TestClient(app) as http:
+        response = http.post(f"{path}/request-review", headers=headers, json=review)
+        assert response.status_code == 200
+        assert response.json()["review_requested_by"] == requester.subject
+        requester_ref = client.document(member_path(org.organization_id, requester.subject))
+        requester_ref.update({"role": Role.APPROVER.value, "version": 2})
+        response = http.post(f"{path}/decision?decision=APPROVED", headers=headers, json=decision)
+        assert response.status_code == 403
+        requester_ref.update({"role": Role.REQUESTER.value, "version": 3})
+
+        decision["subject"] = approver.subject
+        approver_ref = client.document(member_path(org.organization_id, approver.subject))
+        approver_ref.update({"active": False, "version": 2})
+        response = http.post(f"{path}/decision?decision=APPROVED", headers=headers, json=decision)
+        assert response.status_code == 403
+        assert (
+            governance.get_approval_request(org.organization_id, approval.approval_id).version == 2
+        )
+        approver_ref.update({"active": True, "version": 3})
+        response = http.post(f"{path}/decision?decision=APPROVED", headers=headers, json=decision)
+        assert response.status_code == 200
+        assert response.json()["decided_by"] == approver.subject
+
+    audits = governance.list_audit(org.organization_id, limit=10)
+    assert [event.actor_id for event in audits if event.event_type == "APPROVAL_GRANTED"] == [
+        approver.subject
+    ]
 
 
 @pytest.mark.firestore

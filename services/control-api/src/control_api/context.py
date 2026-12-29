@@ -2,9 +2,10 @@
 
 from typing import Annotated
 
+from changeops_persistence.admission import is_organization_id
 from fastapi import Depends, Header
 
-from control_api.errors import ActorRequiredError, TenantRequiredError
+from control_api.errors import ActorRequiredError, ControlApiError, TenantRequiredError
 
 
 def _validated_identifier(value: str | None) -> str | None:
@@ -26,6 +27,8 @@ async def require_tenant(
     tenant_id = _validated_identifier(x_tenant_id)
     if tenant_id is None:
         raise TenantRequiredError
+    if is_organization_id(tenant_id):
+        raise ControlApiError("access_denied", "Use the organization access API.", 403)
     return tenant_id
 
 

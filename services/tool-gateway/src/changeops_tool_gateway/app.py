@@ -1,8 +1,7 @@
 """Authenticated approval and evaluate-and-execute HTTP boundary."""
 
-from __future__ import annotations
-
 import asyncio
+import hmac
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -40,6 +39,7 @@ from changeops_persistence import (
     PersistenceError,
     TenantScopeViolationError,
 )
+from changeops_persistence.admission import Identifier, is_organization_id
 from changeops_policy_engine import (
     IdentityKind,
     PolicyEngine,
@@ -50,6 +50,7 @@ from changeops_policy_engine import (
 from fastapi import Depends, FastAPI, Header, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from google.api_core.exceptions import GoogleAPIError
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -80,10 +81,13 @@ from changeops_tool_gateway.models import (
     ApprovalListResponse,
     ApprovalRequestRecord,
     ApprovalRequestStatus,
+    ApprovalReview,
     AuditListResponse,
     GatewayExecutionRequest,
     GatewayExecutionResult,
     HealthResponse,
+    MemberDecisionRequest,
+    MemberReviewRequest,
     ToolExecutionStatus,
 )
 from changeops_tool_gateway.quota import ToolQuotaManager
@@ -422,7 +426,8 @@ def create_app(
         return _problem(request, GatewayNotFoundError("change"))
 
     @app.exception_handler(PersistenceError)
-    async def persistence_error_handler(request: Request, _: PersistenceError) -> JSONResponse:
+    @app.exception_handler(GoogleAPIError)
+    async def persistence_error_handler(request: Request, _: Exception) -> JSONResponse:
         logger.exception("tool_gateway_persistence_failure", request_id=request.state.request_id)
         return _problem(
             request,
@@ -520,6 +525,8 @@ def create_app(
         identity: Annotated[VerifiedIdentity, Depends(_authenticate_identity)],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
     ) -> ApprovalListResponse:
+        if is_organization_id(identity.tenant_id):
+            raise AuthorizationError
         _require_roles(
             identity,
             {UserRole.APPROVER, UserRole.AUDITOR, UserRole.PLATFORM_ADMIN},
@@ -536,6 +543,8 @@ def create_app(
         approval_id: str,
         identity: Annotated[VerifiedIdentity, Depends(_authenticate_identity)],
     ) -> ApprovalRequestRecord:
+        if is_organization_id(identity.tenant_id):
+            raise AuthorizationError
         _require_roles(
             identity,
             {UserRole.APPROVER, UserRole.AUDITOR, UserRole.PLATFORM_ADMIN},
@@ -549,6 +558,8 @@ def create_app(
         identity: VerifiedIdentity,
         target: ApprovalRequestStatus,
     ) -> ApprovalRequestRecord:
+        if is_organization_id(identity.tenant_id):
+            raise AuthorizationError
         _require_roles(identity, {UserRole.APPROVER, UserRole.PLATFORM_ADMIN})
         timestamp = now()
         record = await _run_sync(
@@ -564,6 +575,111 @@ def create_app(
             enqueue_callback=callback_notifier is not None,
         )
         await deliver_callback(record)
+        return record
+
+    def enterprise_governance(
+        organization_id: Identifier,
+        secret: Annotated[str | None, Header(alias="X-Enterprise-Approval-Secret")] = None,
+    ) -> FirestoreGovernanceRepository:
+        expected = resolved.enterprise_approval_secret
+        if expected is None or not isinstance(governance, FirestoreGovernanceRepository):
+            raise GatewayNotFoundError("organization approval service")
+        if secret is None or not hmac.compare_digest(secret.encode(), expected.encode()):
+            raise AuthenticationError
+        if not is_organization_id(organization_id):
+            raise AuthorizationError
+        return governance
+
+    @app.get("/internal/v1/organizations/{organization_id}/approvals")
+    async def organization_approvals(
+        organization_id: Identifier,
+        subject: Annotated[str, Header(alias="X-Enterprise-Subject", min_length=1, max_length=128)],
+        repository: Annotated[FirestoreGovernanceRepository, Depends(enterprise_governance)],
+    ) -> ApprovalListResponse:
+        await _run_sync(repository.require_member, organization_id, subject)
+        items = await _run_sync(repository.list_approval_requests, organization_id, limit=50)
+        return ApprovalListResponse(items=items, count=len(items))
+
+    @app.get("/internal/v1/organizations/{organization_id}/approvals/{approval_id}")
+    async def organization_approval(
+        organization_id: Identifier,
+        approval_id: Identifier,
+        subject: Annotated[str, Header(alias="X-Enterprise-Subject", min_length=1, max_length=128)],
+        repository: Annotated[FirestoreGovernanceRepository, Depends(enterprise_governance)],
+    ) -> ApprovalReview:
+        await _run_sync(repository.require_member, organization_id, subject)
+        approval = await _run_sync(repository.get_approval_request, organization_id, approval_id)
+        plan = await _run_sync(
+            repository.get_plan, organization_id, approval.change_id, approval.plan_id
+        )
+        if calculate_plan_hash(plan) != approval.plan_hash:
+            raise GatewayConflictError("Stored approval and plan do not match.")
+        change = await _run_sync(changes.get, organization_id, approval.change_id)
+        return ApprovalReview(
+            approval=approval,
+            plan=plan,
+            current=(
+                approval.status is ApprovalRequestStatus.PENDING
+                and approval.expires_at > now()
+                and change.status is WorkflowState.AWAITING_APPROVAL
+                and change.plan_hash == approval.plan_hash
+                and change.plan_version == approval.plan_version
+                and change.environment == approval.environment
+            ),
+        )
+
+    @app.post("/internal/v1/organizations/{organization_id}/approvals/{approval_id}/request-review")
+    async def request_organization_review(
+        organization_id: Identifier,
+        approval_id: Identifier,
+        body: MemberReviewRequest,
+        repository: Annotated[FirestoreGovernanceRepository, Depends(enterprise_governance)],
+    ) -> ApprovalRequestRecord:
+        return await _run_sync(
+            repository.request_review,
+            tenant_id=organization_id,
+            approval_id=approval_id,
+            subject=body.subject,
+            expected_version=body.expected_version,
+            plan_hash=body.plan_hash,
+            now=now(),
+        )
+
+    @app.post("/internal/v1/organizations/{organization_id}/approvals/{approval_id}/decision")
+    async def decide_organization_approval(
+        organization_id: Identifier,
+        approval_id: Identifier,
+        decision: ApprovalRequestStatus,
+        body: MemberDecisionRequest,
+        repository: Annotated[FirestoreGovernanceRepository, Depends(enterprise_governance)],
+    ) -> ApprovalRequestRecord:
+        if decision is ApprovalRequestStatus.PENDING:
+            raise GatewayValidationError("Select a final approval decision.")
+        if not body.mfa:
+            raise AuthorizationError(
+                "Multi-factor authentication is required for approval decisions."
+            )
+        if callback_notifier is None:
+            raise GatewayError(
+                code="CALLBACK_UNAVAILABLE",
+                title="Callback unavailable",
+                detail="The workflow callback is not configured.",
+                status_code=503,
+            )
+        record = await _run_sync(
+            repository.decide_approval,
+            tenant_id=organization_id,
+            approval_id=approval_id,
+            target=decision,
+            expected_version=body.expected_version,
+            decided_by=body.subject,
+            decided_by_roles=(UserRole.APPROVER,),
+            comment=body.comment,
+            decided_at=now(),
+            enqueue_callback=True,
+            enterprise_plan_hash=body.plan_hash,
+        )
+        # The durable worker delivers the decision. The request only waits for the commit.
         return record
 
     @app.post(
@@ -622,6 +738,8 @@ def create_app(
         identity: Annotated[VerifiedIdentity, Depends(_authenticate_identity)],
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ) -> AuditListResponse:
+        if is_organization_id(identity.tenant_id):
+            raise AuthorizationError
         _require_roles(identity, {UserRole.AUDITOR, UserRole.PLATFORM_ADMIN})
         items = await _run_sync(governance.list_audit, identity.tenant_id, limit=limit)
         return AuditListResponse(items=items, count=len(items))

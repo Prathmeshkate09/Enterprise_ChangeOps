@@ -287,6 +287,9 @@ class Settings(BaseSettings):
     enterprise_access_enabled: bool = Field(
         default=False, validation_alias="ENTERPRISE_ACCESS_ENABLED"
     )
+    enterprise_approval_secret: str | None = Field(
+        default=None, validation_alias="ENTERPRISE_APPROVAL_SECRET", repr=False
+    )
     identity_platform_project: str | None = Field(
         default=None, validation_alias="IDENTITY_PLATFORM_PROJECT"
     )
@@ -297,6 +300,15 @@ class Settings(BaseSettings):
 
         if self.production_writes_enabled:
             raise ValueError("Production writes are disabled in Enterprise ChangeOps.")
+        if self.enterprise_approval_secret == "":
+            self.enterprise_approval_secret = None
+        if self.enterprise_approval_secret is not None and (
+            len(self.enterprise_approval_secret.encode()) < 32
+            or self.persistence_backend is not PersistenceBackend.FIRESTORE
+        ):
+            raise ValueError(
+                "Organization approvals require Firestore and a secret of at least 32 bytes."
+            )
         if self.enterprise_access_enabled and (
             not self.identity_platform_project
             or self.persistence_backend is not PersistenceBackend.FIRESTORE
