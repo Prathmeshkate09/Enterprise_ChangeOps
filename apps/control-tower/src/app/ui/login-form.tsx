@@ -2,7 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import { getApps, initializeApp } from "firebase/app";
+import { getApps, initializeApp } from "@firebase/app";
 import {
   getAuth,
   GoogleAuthProvider,
@@ -15,7 +15,7 @@ import {
   type MultiFactorError,
   type MultiFactorResolver,
   type UserCredential,
-} from "firebase/auth";
+} from "@firebase/auth";
 
 type Config = { apiKey: string; authDomain: string; projectId: string };
 

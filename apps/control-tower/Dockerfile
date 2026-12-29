@@ -4,7 +4,8 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY apps/control-tower/package.json apps/control-tower/package.json
 COPY packages/contracts-typescript/package.json packages/contracts-typescript/package.json
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci \
+    && mkdir -p apps/control-tower/node_modules
 
 FROM node:22-alpine AS builder
 WORKDIR /app

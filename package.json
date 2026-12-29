@@ -16,5 +16,8 @@
   "engines": {
     "node": ">=22.0.0"
   },
+  "overrides": {
+    "@firebase/app": "0.16.1"
+  },
   "packageManager": "npm@11.12.0"
 }
