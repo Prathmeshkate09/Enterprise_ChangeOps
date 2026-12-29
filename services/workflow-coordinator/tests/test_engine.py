@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import ClassVar
+from uuid import uuid4
 
 import pytest
 from changeops_contracts import (
@@ -21,9 +23,11 @@ from changeops_contracts import (
     derive_change_id,
     sha256_digest,
 )
-from changeops_persistence import InMemoryChangeStateRepository
+from changeops_persistence import FirestoreChangeStateRepository, InMemoryChangeStateRepository
 from changeops_workflow_coordinator.clients import DependencyCallError, SnapshotRecord
 from changeops_workflow_coordinator.engine import WorkflowEngine
+from changeops_workflow_coordinator.errors import WorkflowPermanentError
+from changeops_workflow_coordinator.firestore_repository import FirestoreWorkflowRepository
 from changeops_workflow_coordinator.models import (
     ApprovalCallbackRequest,
     WorkflowRuntimeStatus,
@@ -31,6 +35,8 @@ from changeops_workflow_coordinator.models import (
 )
 from changeops_workflow_coordinator.repository import InMemoryWorkflowRepository
 from changeops_workflow_coordinator.retry import RetryPolicy
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.firestore_v1 import Client
 
 NOW = datetime(2026, 8, 28, 12, 0, tzinfo=UTC)
 
@@ -111,9 +117,13 @@ class FakeFleet:
         self.plan = plan
         self.calls = 0
         self.error_code = error_code
+        self.feedback: list[str | None] = []
 
-    async def analyze(self, **_: object) -> SimpleNamespace:
+    async def analyze(
+        self, *, revision_feedback: str | None = None, **_: object
+    ) -> SimpleNamespace:
         self.calls += 1
+        self.feedback.append(revision_feedback)
         if self.error_code is not None:
             raise DependencyCallError(self.error_code, transient=False)
         return SimpleNamespace(
@@ -155,13 +165,20 @@ class FakeSandboxes:
         passed = not (system == "support" and self.fail_support_verification)
         return SimpleNamespace(passed=passed)
 
-    async def restore(self, *, system: str, **_: object) -> SimpleNamespace:
+    async def restore(
+        self, *, system: str, expected_configuration_hash: str | None = None, **_: object
+    ) -> SimpleNamespace:
+        original = self.original_hashes[system]
+        if self.current_hashes[system] == original:
+            return SimpleNamespace(
+                outcome="already_restored" if system in self.restored else "no_mutation",
+                configuration_hash=original,
+            )
+        if self.current_hashes[system] != expected_configuration_hash:
+            raise DependencyCallError("rollback_conflict", transient=False)
         self.current_hashes[system] = self.original_hashes[system]
         self.restored.append(system)
-        return SimpleNamespace(restored=True)
-
-    async def configuration_hash(self, *, system: str, **_: object) -> str:
-        return self.current_hashes[system]
+        return SimpleNamespace(outcome="restored", configuration_hash=original)
 
 
 class FakeGateway:
@@ -170,6 +187,8 @@ class FakeGateway:
         self.transient_analytics = transient_analytics
         self.approval_calls = 0
         self.attempts: defaultdict[str, int] = defaultdict(int)
+        self.executions: dict[str, SimpleNamespace] = {}
+        self.mutations: defaultdict[str, int] = defaultdict(int)
 
     async def create_approval(self, **_: object) -> None:
         self.approval_calls += 1
@@ -179,13 +198,28 @@ class FakeGateway:
         self.attempts[system] += 1
         if system == "analytics" and self.transient_analytics and self.attempts[system] == 1:
             raise DependencyCallError("TRANSIENT_ANALYTICS_FAILURE", transient=True)
+        if step.idempotency_key in self.executions:
+            result = self.executions[step.idempotency_key]
+            return SimpleNamespace(**{**vars(result), "replayed": True})
+        self.mutations[system] += 1
         new_hash = sha256_digest({"system": system, "field": "customer_uuid"})
         self.sandboxes.current_hashes[system] = new_hash
-        return SimpleNamespace(
+        result = SimpleNamespace(
             execution_id=f"execution_{system}",
             output_hash=new_hash,
+            output={
+                "system_id": system,
+                "field_name": "field",
+                "before": "customer_id",
+                "after": "customer_uuid",
+                "idempotency_key": step.idempotency_key,
+                "configuration_hash": new_hash,
+                "replayed": False,
+            },
             replayed=False,
         )
+        self.executions[step.idempotency_key] = result
+        return result
 
 
 def build_engine(
@@ -222,6 +256,191 @@ def build_engine(
         clock=lambda: NOW,
     )
     return engine, workflows, changes, fleet, gateway, sandboxes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["execution", "verification", "rollback", "completion"])
+async def test_restart_recovers_accepted_decision_without_repeating_mutations(
+    stage: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = build_event()
+    engine, workflows, changes, fleet, gateway, sandboxes = build_engine(
+        event, fail_support_verification=stage == "rollback"
+    )
+    waiting = await engine.process_event(event)
+    decision = approval_callback(waiting)
+    if stage == "execution":
+        execute = gateway.execute
+
+        async def interrupt_execution(**kwargs):
+            result = await execute(**kwargs)
+            if gateway.sandboxes.system_for_step(kwargs["step"]) == "crm":
+                raise asyncio.CancelledError
+            return result
+
+        monkeypatch.setattr(gateway, "execute", interrupt_execution)
+    elif stage == "verification":
+
+        async def interrupt_verification(**_):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(sandboxes, "verify", interrupt_verification)
+    elif stage == "rollback":
+        restore = sandboxes.restore
+
+        async def interrupt_restore(*, system, **kwargs):
+            result = await restore(system=system, **kwargs)
+            if system == "analytics":
+                raise asyncio.CancelledError
+            return result
+
+        monkeypatch.setattr(sandboxes, "restore", interrupt_restore)
+    else:
+
+        async def interrupt_completion(*_, **__):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(engine, "_terminal", interrupt_completion)
+
+    with pytest.raises(asyncio.CancelledError):
+        await engine.resume_approval(decision)
+    monkeypatch.undo()
+    interrupted = workflows.get(waiting.tenant_id, waiting.change_id, waiting.workflow_execution_id)
+    assert interrupted.pending_decision == decision
+    assert interrupted.recovery_due_at is not None
+    assert (await engine.process_event(event)).version == interrupted.version
+    started = interrupted.recovery_due_at + timedelta(seconds=1)
+    restarted = WorkflowEngine(
+        workflows=workflows,
+        changes=changes,
+        fleet=fleet,  # type: ignore[arg-type]
+        gateway=gateway,  # type: ignore[arg-type]
+        sandboxes=sandboxes,  # type: ignore[arg-type]
+        retry_policy=RetryPolicy(maximum_attempts=3, base_delay_seconds=0.001),
+        clock=lambda: started,
+    )
+    await asyncio.gather(restarted.recover_due(), restarted.resume_approval(decision))
+    finished = workflows.get(waiting.tenant_id, waiting.change_id, waiting.workflow_execution_id)
+    expected = (
+        WorkflowRuntimeStatus.FAILED if stage == "rollback" else (WorkflowRuntimeStatus.COMPLETED)
+    )
+    assert finished.status is expected
+    assert finished.pending_decision is None
+    assert workflows.list_due(started, limit=10) == ()
+    assert gateway.mutations == {"crm": 1, "analytics": 1, "support": 1}
+    if stage == "rollback":
+        assert sandboxes.restored == ["support", "analytics", "crm"]
+        assert finished.last_error_code == "SUPPORT_VERIFICATION_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_revision_recovers_approval_creation_and_requires_new_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = build_event()
+    engine, workflows, changes, fleet, gateway, _ = build_engine(event)
+    original = await engine.process_event(event)
+    original_decision = approval_callback(original)
+    feedback = "Recheck the affected mappings against the latest evidence."
+    revision = original_decision.model_copy(
+        update={"status": "CHANGES_REQUESTED", "revision_feedback": feedback}
+    )
+    monkeypatch.setattr(engine, "_clock", lambda: NOW + timedelta(minutes=1))
+
+    async def interrupt_creation(**_):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway, "create_approval", interrupt_creation)
+        with pytest.raises(asyncio.CancelledError):
+            await engine.resume_approval(revision)
+    prepared = workflows.get(original.tenant_id, original.change_id, original.workflow_execution_id)
+    assert prepared.plan and original.plan
+    assert prepared.plan.version == original.plan.version + 1
+    assert prepared.approval_id != original.approval_id
+    assert prepared.plan.plan_id != original.plan.plan_id
+    assert prepared.plan_hash != original.plan_hash
+    assert prepared.approval_expires_at and original.approval_expires_at
+    assert prepared.approval_expires_at > original.approval_expires_at
+    assert fleet.feedback == [None, feedback]
+    assert not gateway.mutations
+
+    monkeypatch.setattr(engine, "_clock", lambda: NOW + timedelta(minutes=5))
+    await engine.recover_due()
+    revised = await engine.resume_approval(
+        revision.model_copy(update={"decided_at": revision.decided_at + timedelta(seconds=1)})
+    )
+    assert revised.status is WorkflowRuntimeStatus.WAITING_APPROVAL
+    assert revised.approval_id == prepared.approval_id
+    assert revised.pending_decision is None
+    assert fleet.calls == 2
+    assert gateway.approval_calls == 2
+    with pytest.raises(WorkflowPermanentError) as error:
+        await engine.resume_approval(original_decision)
+    assert error.value.code == "APPROVAL_CALLBACK_SCOPE_MISMATCH"
+    assert changes.get(original.tenant_id, original.change_id).plan_hash == revised.plan_hash
+    assert not gateway.mutations
+    completed = await engine.resume_approval(approval_callback(revised))
+    assert completed.status is WorkflowRuntimeStatus.COMPLETED
+    assert gateway.mutations == {"crm": 1, "analytics": 1, "support": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.firestore
+async def test_firestore_recovery_survives_new_repository_and_excludes_active_leases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = f"demo-recovery-{uuid4().hex[:12]}"
+
+    def repositories():
+        client = Client(project=project, credentials=AnonymousCredentials())
+        return FirestoreWorkflowRepository(client), FirestoreChangeStateRepository(client)
+
+    event = build_event()
+    _, _, _, fleet, gateway, sandboxes = build_engine(event)
+
+    def start_engine(workflows, changes, *, offset: timedelta = timedelta()):
+        return WorkflowEngine(
+            workflows=workflows,
+            changes=changes,
+            fleet=fleet,
+            gateway=gateway,
+            sandboxes=sandboxes,
+            retry_policy=RetryPolicy(maximum_attempts=3, base_delay_seconds=0.001),
+            clock=lambda: datetime.now(UTC) + offset,
+        )
+
+    workflows, changes = repositories()
+    engine = start_engine(workflows, changes)
+    waiting = await engine.process_event(event)
+    callback = approval_callback(waiting).model_copy(update={"decided_at": datetime.now(UTC)})
+
+    async def interrupt_verification(**_):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sandboxes, "verify", interrupt_verification)
+        with pytest.raises(asyncio.CancelledError):
+            await engine.resume_approval(callback)
+    fresh_workflows, fresh_changes = repositories()
+    interrupted = fresh_workflows.get(
+        waiting.tenant_id, waiting.change_id, waiting.workflow_execution_id
+    )
+    assert interrupted.status is WorkflowRuntimeStatus.VERIFYING
+    assert interrupted.pending_decision == callback
+    assert fresh_workflows.list_due(datetime.now(UTC), limit=10) == ()
+    assert interrupted.recovery_due_at is not None
+    assert fresh_workflows.list_due(interrupted.recovery_due_at, limit=10) == (interrupted,)
+    restarted = start_engine(fresh_workflows, fresh_changes, offset=timedelta(minutes=4))
+    await restarted.recover_due()
+    completed = fresh_workflows.get(
+        waiting.tenant_id, waiting.change_id, waiting.workflow_execution_id
+    )
+    assert completed.status is WorkflowRuntimeStatus.COMPLETED
+    assert completed.pending_decision is None
+    assert fresh_workflows.list_due(datetime.now(UTC) + timedelta(hours=1), limit=10) == ()
+    assert gateway.mutations == {"crm": 1, "analytics": 1, "support": 1}
 
 
 def approval_callback(waiting: object) -> ApprovalCallbackRequest:
@@ -285,6 +504,37 @@ async def test_verification_failure_restores_every_bound_snapshot() -> None:
     assert sandboxes.current_hashes == sandboxes.original_hashes
     assert sandboxes.restored == ["support", "analytics", "crm"]
     assert changes.get(event.tenant_id, derive_change_id(event)).status is WorkflowState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_rollback_conflict_preserves_followup_write_and_restores_other_systems(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event = build_event()
+    engine, _, changes, _, _, sandboxes = build_engine(event, fail_support_verification=True)
+    waiting = await engine.process_event(event)
+    verify = sandboxes.verify
+    independent_hash = sha256_digest({"system": "crm", "field": "operator_field"})
+
+    async def concurrent_change(*, system, **kwargs):
+        if system == "support":
+            sandboxes.current_hashes["crm"] = independent_hash
+        return await verify(system=system, **kwargs)
+
+    monkeypatch.setattr(sandboxes, "verify", concurrent_change)
+    completed = await engine.resume_approval(approval_callback(waiting))
+    assert completed.status is WorkflowRuntimeStatus.NEEDS_ATTENTION
+    assert changes.get(waiting.tenant_id, waiting.change_id).status is WorkflowState.NEEDS_ATTENTION
+    tasks = {task.system_id: task for task in completed.tasks}
+    assert tasks["crm"].status is WorkflowTaskStatus.ROLLBACK_FAILED
+    assert tasks["crm"].error_code == "rollback_conflict"
+    assert tasks["analytics"].status is WorkflowTaskStatus.ROLLED_BACK
+    assert tasks["support"].status is WorkflowTaskStatus.ROLLED_BACK
+    assert sandboxes.current_hashes["crm"] == independent_hash
+    assert sandboxes.restored == ["support", "analytics"]
+    assert "WORKFLOW_ROLLBACK_CONFLICT" in {
+        item.event_type for item in changes.list_audit(event.tenant_id, waiting.change_id)
+    }
 
 
 @pytest.mark.asyncio

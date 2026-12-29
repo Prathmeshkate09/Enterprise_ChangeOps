@@ -33,6 +33,15 @@ class PatchConflictError(SandboxError):
         )
 
 
+class RestoreConflictError(SandboxError):
+    def __init__(self) -> None:
+        super().__init__(
+            "rollback_conflict",
+            "The snapshot cannot be restored without overwriting an unowned configuration.",
+            409,
+        )
+
+
 class ContractVersionNotFoundError(SandboxError):
     def __init__(self, version: str) -> None:
         super().__init__(

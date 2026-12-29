@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 from typing import Any
 
+import pytest
 from changeops_sandbox.analytics_api import create_app as create_analytics_app
 from changeops_sandbox.catalog_api import create_app as create_catalog_app
 from changeops_sandbox.crm_api import create_app as create_crm_app
@@ -30,6 +31,16 @@ def post_json(client: TestClient, path: str, payload: dict[str, Any]) -> dict[st
     response = client.post(path, headers=TENANT_HEADERS, json=payload)
     response.raise_for_status()
     return response.json()
+
+
+def restore_payload(system: str, applied: dict[str, Any] | None = None) -> dict[str, Any]:
+    patch = patch_payload(system)
+    return {
+        "change_id": patch["change_id"],
+        "plan_hash": patch["plan_hash"],
+        "idempotency_key": patch["idempotency_key"],
+        "expected_configuration_hash": applied["configuration_hash"] if applied else None,
+    }
 
 
 def get_json(client: TestClient, path: str) -> dict[str, Any]:
@@ -64,7 +75,7 @@ def test_typed_calls_complete_verify_and_roll_back_field_migration() -> None:
 
         crm_preview = post_json(crm, "/v1/patches/dry-run", patch_payload("crm"))
         assert crm_preview["would_change"] is True
-        post_json(crm, "/v1/patches/apply", patch_payload("crm"))
+        crm_result = post_json(crm, "/v1/patches/apply", patch_payload("crm"))
 
         usage = get_json(analytics, "/v1/field-usage?field=customer_id")
         assert "transformation://customer-daily-etl" in usage["resources"]
@@ -89,7 +100,7 @@ def test_typed_calls_complete_verify_and_roll_back_field_migration() -> None:
         )
         assert analytics_replay["replayed"] is True
 
-        post_json(support, "/v1/patches/apply", patch_payload("support"))
+        support_result = post_json(support, "/v1/patches/apply", patch_payload("support"))
 
         assert get_json(crm, "/v1/configuration")["source_field"] == "customer_uuid"
         assert get_json(analytics, "/v1/configuration")["source_field"] == "customer_uuid"
@@ -120,15 +131,19 @@ def test_typed_calls_complete_verify_and_roll_back_field_migration() -> None:
 
         post_json(
             support,
-            f"/v1/snapshots/{support_snapshot['snapshot_id']}/restore",
-            {},
+            f"/v1/snapshots/{support_snapshot['snapshot_id']}/restore-if-owned",
+            restore_payload("support", support_result),
         )
         post_json(
             analytics,
-            f"/v1/snapshots/{analytics_snapshot['snapshot_id']}/restore",
-            {},
+            f"/v1/snapshots/{analytics_snapshot['snapshot_id']}/restore-if-owned",
+            restore_payload("analytics", analytics_result),
         )
-        post_json(crm, f"/v1/snapshots/{crm_snapshot['snapshot_id']}/restore", {})
+        post_json(
+            crm,
+            f"/v1/snapshots/{crm_snapshot['snapshot_id']}/restore-if-owned",
+            restore_payload("crm", crm_result),
+        )
         post_json(
             catalog,
             f"/v1/snapshots/{catalog_snapshot['snapshot_id']}/restore",
@@ -180,12 +195,85 @@ def test_cross_tenant_snapshot_restore_fails_closed() -> None:
             headers={"X-Tenant-ID": "tenant_alpha"},
         ).json()
         response = client.post(
-            f"/v1/snapshots/{snapshot['snapshot_id']}/restore",
+            f"/v1/snapshots/{snapshot['snapshot_id']}/restore-if-owned",
             headers={"X-Tenant-ID": "tenant_beta"},
+            json=restore_payload("crm"),
         )
 
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "tenant_scope_violation"
+
+
+@pytest.mark.parametrize("returns_to_same_value", [False, True])
+def test_restore_preserves_an_intervening_analytics_write(returns_to_same_value: bool) -> None:
+    with TestClient(create_analytics_app()) as client:
+        snapshot = post_json(client, "/v1/snapshots", {})
+        result = post_json(client, "/v1/patches/apply", patch_payload("analytics"))
+        independent = {
+            **patch_payload("analytics"),
+            "old_field": "customer_uuid",
+            "new_field": "operator_field",
+            "change_id": "independent",
+            "idempotency_key": "independent:first",
+        }
+        post_json(client, "/v1/patches/apply", independent)
+        if returns_to_same_value:
+            post_json(
+                client,
+                "/v1/patches/apply",
+                {
+                    **independent,
+                    "old_field": "operator_field",
+                    "new_field": "customer_uuid",
+                    "idempotency_key": "independent:second",
+                },
+            )
+        current = get_json(client, "/v1/configuration")
+        path = f"/v1/snapshots/{snapshot['snapshot_id']}/restore-if-owned"
+        response = client.post(
+            path, headers=TENANT_HEADERS, json=restore_payload("analytics", result)
+        )
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "rollback_conflict"
+        assert get_json(client, "/v1/configuration") == current
+
+
+def test_guarded_restore_checks_scope_and_safely_replays() -> None:
+    with TestClient(create_crm_app()) as client:
+        snapshot = post_json(client, "/v1/snapshots", {})
+        applied = post_json(client, "/v1/patches/apply", patch_payload("crm"))
+        path = f"/v1/snapshots/{snapshot['snapshot_id']}/restore-if-owned"
+        payload = restore_payload("crm", applied)
+        for invalid in (
+            {**payload, "change_id": "different"},
+            {**payload, "plan_hash": "sha256:" + "b" * 64},
+            {**payload, "expected_configuration_hash": snapshot["configuration_hash"]},
+        ):
+            assert client.post(path, headers=TENANT_HEADERS, json=invalid).status_code == 409
+        assert client.post(path, headers=TENANT_HEADERS, json={}).status_code == 422
+        assert post_json(client, path, payload)["outcome"] == "restored"
+        assert post_json(client, path, payload)["outcome"] == "already_restored"
+        assert get_json(client, "/v1/configuration") == snapshot["configuration"]
+
+
+def test_rollback_with_no_receipt_blocks_delayed_apply() -> None:
+    with TestClient(create_support_app()) as client:
+        snapshot = post_json(client, "/v1/snapshots", {})
+        result = post_json(
+            client,
+            f"/v1/snapshots/{snapshot['snapshot_id']}/restore-if-owned",
+            restore_payload("support"),
+        )
+        assert result["outcome"] == "no_mutation"
+        assert result["restored"] is False
+        delayed = client.post(
+            "/v1/patches/apply",
+            headers=TENANT_HEADERS,
+            json=patch_payload("support"),
+        )
+        assert delayed.status_code == 409
+        assert delayed.json()["error"]["code"] == "patch_cancelled"
+        assert get_json(client, "/v1/configuration") == snapshot["configuration"]
 
 
 def test_support_verification_failure_injection_is_bounded_and_resettable() -> None:

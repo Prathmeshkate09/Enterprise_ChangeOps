@@ -213,8 +213,8 @@ Deploy-Service changeops-workflow-coordinator workflow-coordinator $workflowAcco
 $workflowUrl = Get-ServiceUrl changeops-workflow-coordinator
 
 $toolEnvironment = "$firestoreEnvironment,SERVICE_AUTH_MODE=google_cloud,WORKFLOW_CALLBACK_URL=$workflowUrl/internal/v1/approval-callbacks,$sandboxUrls,AUTH_AUDIENCE=enterprise-changeops-tool-gateway"
-Deploy-Service changeops-tool-gateway tool-gateway $toolAccount 8300 $toolEnvironment 0 2 `
-    "TOOL_GATEWAY_AUTH_SECRET=changeops-tool-auth:latest,WORKFLOW_CALLBACK_SECRET=changeops-workflow-callback:latest"
+Deploy-Service changeops-tool-gateway tool-gateway $toolAccount 8300 $toolEnvironment 1 2 `
+    "TOOL_GATEWAY_AUTH_SECRET=changeops-tool-auth:latest,WORKFLOW_CALLBACK_SECRET=changeops-workflow-callback:latest" -AlwaysAllocated
 $toolUrl = Get-ServiceUrl changeops-tool-gateway
 
 Invoke-Gcloud run services update changeops-workflow-coordinator --project $Project --region $Region `
@@ -222,7 +222,7 @@ Invoke-Gcloud run services update changeops-workflow-coordinator --project $Proj
 
 $eventEnvironment = "$firestoreEnvironment,PUBSUB_MANAGE_RESOURCES=false,CONTROL_API_BASE_URL=$controlUrl"
 Deploy-Service changeops-event-gateway event-gateway $eventAccount 8400 $eventEnvironment 1 2 `
-    "EVENT_GATEWAY_WEBHOOK_SECRET=changeops-event-webhook:latest"
+    "EVENT_GATEWAY_WEBHOOK_SECRET=changeops-event-webhook:latest" -AlwaysAllocated
 $eventUrl = Get-ServiceUrl changeops-event-gateway
 
 $towerEnvironment = "$baseEnvironment,SERVICE_AUTH_MODE=google_cloud,CONTROL_TOWER_ENVIRONMENT=sandbox,CONTROL_TOWER_SANDBOX_ACTIONS_ENABLED=true,DEMO_TENANT_ID=tenant-managed-verification,AUTH_AUDIENCE=enterprise-changeops-tool-gateway,CONTROL_API_BASE_URL=$controlUrl,AGENT_FLEET_BASE_URL=$agentUrl,TOOL_GATEWAY_BASE_URL=$toolUrl,EVENT_GATEWAY_BASE_URL=$eventUrl,WORKFLOW_COORDINATOR_BASE_URL=$workflowUrl"

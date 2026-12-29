@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -10,7 +11,7 @@ from typing import Annotated, ParamSpec, TypeVar
 from uuid import uuid4
 
 from changeops_contracts import ChangeEvent, derive_change_id
-from changeops_core import PersistenceBackend, Settings, configure_logging, get_settings
+from changeops_core import PersistenceBackend, Settings, configure_logging, get_logger, get_settings
 from fastapi import FastAPI, Header, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -22,7 +23,12 @@ from starlette.responses import Response
 from changeops_event_gateway.auth import WebhookSignatureVerifier
 from changeops_event_gateway.errors import EventDependencyError, EventGatewayError
 from changeops_event_gateway.firestore_repository import FirestoreEventInboxRepository
-from changeops_event_gateway.models import EventAcceptedResponse, HealthResponse, InboxStatus
+from changeops_event_gateway.models import (
+    EventAcceptedResponse,
+    EventInboxRecord,
+    HealthResponse,
+    InboxStatus,
+)
 from changeops_event_gateway.publisher import EventPublisher, PubSubEventPublisher
 from changeops_event_gateway.rate_limit import TenantEventRateLimiter
 from changeops_event_gateway.repository import EventInboxRepository, InMemoryEventInboxRepository
@@ -99,11 +105,74 @@ def create_app(
     change_status_base_url = resolved.control_api_base_url.rstrip("/")
     now = clock or (lambda: datetime.now(UTC))
     configure_logging(resolved.log_level)
+    logger = get_logger("event-publish-outbox")
+
+    async def deliver(record: EventInboxRecord) -> EventInboxRecord | None:
+        reservation = await _run_sync(
+            inbox.reserve_publish,
+            tenant_id=record.tenant_id,
+            key=record.event_key,
+            now=now(),
+            expected_version=record.version,
+        )
+        if reservation is None:
+            return None
+        try:
+            message_id = await _run_sync(
+                event_publisher.publish, reservation.event, reservation.change_id
+            )
+        except Exception as error:
+            await _run_sync(
+                inbox.mark_publish_failed,
+                tenant_id=reservation.tenant_id,
+                key=reservation.event_key,
+                expected_version=reservation.version,
+                error_code="PUBSUB_PUBLISH_FAILED",
+                now=now(),
+            )
+            raise EventDependencyError("PUBSUB_PUBLISH_FAILED") from error
+        return await _run_sync(
+            inbox.mark_published,
+            tenant_id=reservation.tenant_id,
+            key=reservation.event_key,
+            expected_version=reservation.version,
+            message_id=message_id,
+            now=now(),
+        )
+
+    async def recover_publications() -> None:
+        async def attempt(record: EventInboxRecord) -> None:
+            try:
+                await deliver(record)
+            except EventDependencyError:
+                logger.warning("event_publication_deferred", event_key=record.event_key)
+            except Exception:
+                logger.exception("event_publication_recovery_failed", event_key=record.event_key)
+
+        while True:
+            await asyncio.sleep(1)
+            try:
+                records = await _run_sync(inbox.list_due, now(), limit=10)
+                await asyncio.gather(*(attempt(record) for record in records))
+            except Exception:
+                logger.exception("event_publication_queue_failed")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        await _run_sync(event_publisher.ensure_ready)
-        yield
+        # The inbox can durably receive events during a Pub/Sub outage.
+        try:
+            await _run_sync(event_publisher.ensure_ready)
+        except Exception:
+            logger.warning("pubsub_unavailable_at_startup")
+        worker = asyncio.create_task(recover_publications())
+        try:
+            yield
+        finally:
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
 
     app = FastAPI(
         title="Enterprise ChangeOps Event Gateway",
@@ -188,40 +257,14 @@ def create_app(
                     status_url=f"{change_status_base_url}/v1/changes/{change_id}",
                     replayed=True,
                 )
-            reservation = await _run_sync(
-                inbox.reserve_publish,
-                tenant_id=event.tenant_id,
-                key=accepted.record.event_key,
-                now=timestamp,
-            )
-            if reservation is None:
-                return EventAcceptedResponse(
-                    event_id=event.event_id,
-                    change_id=change_id,
-                    status=InboxStatus.PUBLISHING,
-                    status_url=f"{change_status_base_url}/v1/changes/{change_id}",
-                    replayed=True,
-                )
             try:
-                message_id = await _run_sync(event_publisher.publish, event, change_id)
-            except Exception as error:
-                await _run_sync(
-                    inbox.mark_publish_failed,
-                    tenant_id=event.tenant_id,
-                    key=reservation.event_key,
-                    expected_version=reservation.version,
-                    error_code="PUBSUB_PUBLISH_FAILED",
-                    now=now(),
-                )
-                raise EventDependencyError("PUBSUB_PUBLISH_FAILED") from error
-            published = await _run_sync(
-                inbox.mark_published,
-                tenant_id=event.tenant_id,
-                key=reservation.event_key,
-                expected_version=reservation.version,
-                message_id=message_id,
-                now=now(),
-            )
+                published = await deliver(accepted.record)
+            except EventDependencyError:
+                # Publication is queued durably. A failure to persist is raised separately.
+                logger.warning("event_publication_deferred", event_key=accepted.record.event_key)
+                accepted_status = InboxStatus.PUBLISH_FAILED
+            else:
+                accepted_status = published.status if published else InboxStatus.PUBLISHING
         except EventGatewayError:
             raise
         except Exception as error:
@@ -229,7 +272,7 @@ def create_app(
         return EventAcceptedResponse(
             event_id=event.event_id,
             change_id=change_id,
-            status=published.status,
+            status=accepted_status,
             status_url=f"{change_status_base_url}/v1/changes/{change_id}",
             replayed=accepted.replayed,
         )

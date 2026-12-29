@@ -25,12 +25,14 @@ from changeops_contracts import (
     derive_workflow_id,
     sha256_digest,
 )
-from changeops_core import StateTransitionService
+from changeops_core import StateTransitionService, get_logger
 from changeops_persistence import (
     ChangeAlreadyExistsError,
     ChangeNotFoundError,
     ChangeStateRepository,
 )
+from changeops_tool_gateway.models import PatchExecutionOutput
+from pydantic import ValidationError
 
 from changeops_workflow_coordinator.clients import (
     DependencyCallError,
@@ -39,6 +41,7 @@ from changeops_workflow_coordinator.clients import (
     SandboxClient,
 )
 from changeops_workflow_coordinator.errors import (
+    WorkflowConflictError,
     WorkflowNotFoundError,
     WorkflowPermanentError,
     WorkflowTransientError,
@@ -56,6 +59,17 @@ from changeops_workflow_coordinator.retry import RetryPolicy
 
 P = ParamSpec("P")
 R = TypeVar("R")
+_RECOVERY_INTERVAL = 5
+_RECOVERY_RETRY = timedelta(seconds=30)
+_WORKER_TIMEOUT = 90
+# Let an in-flight sandbox request settle before another worker can take over.
+_LEASE_DURATION = timedelta(minutes=3)
+_TERMINAL = {
+    WorkflowRuntimeStatus.COMPLETED,
+    WorkflowRuntimeStatus.FAILED,
+    WorkflowRuntimeStatus.NEEDS_ATTENTION,
+    WorkflowRuntimeStatus.DEAD_LETTERED,
+}
 
 
 async def _run_sync(function: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> R:
@@ -81,6 +95,7 @@ class WorkflowEngine:
         self._sandboxes = sandboxes
         self._retry = retry_policy
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._logger = get_logger("workflow-recovery")
 
     async def process_event(self, event: ChangeEvent) -> WorkflowExecutionRecord:
         """Create or resume one workflow for an at-least-once event delivery."""
@@ -95,6 +110,11 @@ class WorkflowEngine:
                 change_id,
                 workflow_id,
             )
+            if record.pending_decision is not None:
+                return await self._resume_pending(record)
+            if record.last_error_code == "APPROVAL_CHANGES_REQUESTED":
+                # Older records require redelivery of the gateway decision to revise safely.
+                return record
             if record.status in {
                 WorkflowRuntimeStatus.WAITING_APPROVAL,
                 WorkflowRuntimeStatus.EXECUTING,
@@ -139,12 +159,27 @@ class WorkflowEngine:
                 WorkflowState.SCREENING,
                 record_updates={"workflow_execution_id": record.workflow_execution_id},
             )
-        if record.plan is None:
+        return await self._prepare_approval(record, change)
+
+    async def _prepare_approval(
+        self, record: WorkflowExecutionRecord, change: ChangeRecord
+    ) -> WorkflowExecutionRecord:
+        revision = record.pending_decision
+        revising = revision is not None and revision.status == "CHANGES_REQUESTED"
+        new_revision = (
+            revision
+            if revision is not None and revising and record.approval_id == revision.approval_id
+            else None
+        )
+        if record.plan is None or new_revision is not None:
             try:
                 analysis = await self._fleet.analyze(
                     change_id=record.change_id,
-                    event=event,
+                    event=record.event,
                     request_id=f"req_{uuid4().hex}",
+                    revision_feedback=(
+                        new_revision.revision_feedback if new_revision is not None else None
+                    ),
                 )
             except DependencyCallError as error:
                 if error.code == "PROMPT_INJECTION_BLOCKED":
@@ -152,7 +187,7 @@ class WorkflowEngine:
                         record,
                         event_type="SECURITY_PROMPT_INJECTION_BLOCKED",
                         action="screen_change_content",
-                        input_document={"event_hash": sha256_digest(event)},
+                        input_document={"event_hash": sha256_digest(record.event)},
                         output_document={"decision": "blocked", "code": error.code},
                         status=AuditStatus.REJECTED,
                         summary=(
@@ -179,6 +214,25 @@ class WorkflowEngine:
                 or analysis.draft_plan_hash != calculate_plan_hash(plan)
             ):
                 return await self._dead_letter(record, "INVALID_FLEET_PLAN")
+            if new_revision is not None:
+                version = new_revision.plan_version + 1
+                plan = plan.model_copy(
+                    update={
+                        "plan_id": f"plan_{record.workflow_execution_id}_v{version}",
+                        "version": version,
+                        "created_at": self._clock(),
+                        "steps": tuple(
+                            step.model_copy(
+                                update={
+                                    "idempotency_key": (
+                                        f"{record.workflow_execution_id}:v{version}:{step.order}"
+                                    )
+                                }
+                            )
+                            for step in plan.steps
+                        ),
+                    }
+                )
             task_timestamp = self._clock()
             tasks = tuple(
                 WorkflowTaskRecord(
@@ -191,6 +245,8 @@ class WorkflowEngine:
                 for step in plan.steps
             )
             approval_id = f"approval_{record.workflow_execution_id}"
+            if new_revision is not None:
+                approval_id = f"{approval_id}_v{plan.version}"
             record = await self._update_record(
                 record,
                 plan=plan,
@@ -231,6 +287,16 @@ class WorkflowEngine:
             if error.transient:
                 raise WorkflowTransientError(error.code) from error
             return await self._dead_letter(record, error.code)
+        if revising:
+            return await self._update_record(
+                record,
+                status=WorkflowRuntimeStatus.WAITING_APPROVAL,
+                last_error_code=None,
+                pending_decision=None,
+                recovery_due_at=None,
+                lease_id=None,
+                last_revision_request=revision,
+            )
         return await self._set_runtime_status(record, WorkflowRuntimeStatus.WAITING_APPROVAL)
 
     async def resume_approval(self, callback: ApprovalCallbackRequest) -> WorkflowExecutionRecord:
@@ -243,12 +309,22 @@ class WorkflowEngine:
             callback.change_id,
             change.workflow_execution_id,
         )
-        if record.status in {
-            WorkflowRuntimeStatus.COMPLETED,
-            WorkflowRuntimeStatus.FAILED,
-            WorkflowRuntimeStatus.NEEDS_ATTENTION,
-        }:
+        if callback.matches_decision(record.last_revision_request):
             return record
+        if callback.matches_decision(record.pending_decision):
+            return await self._resume_pending(record)
+        if (
+            callback.status == "CHANGES_REQUESTED"
+            and record.plan is not None
+            and record.plan.version > callback.plan_version
+        ):
+            # This terminal revision decision has already been superseded.
+            # A late outbox retry must never trigger another replan.
+            expected_id = f"approval_{record.workflow_execution_id}"
+            if callback.plan_version > 1:
+                expected_id = f"{expected_id}_v{callback.plan_version}"
+            if callback.approval_id == expected_id:
+                return record
         plan = self._require_plan(record)
         if (
             record.approval_id != callback.approval_id
@@ -256,34 +332,150 @@ class WorkflowEngine:
             or plan.version != callback.plan_version
         ):
             raise WorkflowPermanentError("APPROVAL_CALLBACK_SCOPE_MISMATCH")
+        if record.status in _TERMINAL:
+            return record
+        if record.pending_decision is not None:
+            raise WorkflowPermanentError("APPROVAL_DECISION_CONFLICT")
+        if change.status is WorkflowState.AWAITING_APPROVAL and (
+            change.plan_hash != callback.plan_hash or change.plan_version != callback.plan_version
+        ):
+            raise WorkflowPermanentError("APPROVAL_CALLBACK_SCOPE_MISMATCH")
+        allowed = {WorkflowState.AWAITING_APPROVAL}
+        if callback.status == "CHANGES_REQUESTED" and (
+            record.last_error_code == "APPROVAL_CHANGES_REQUESTED"
+        ):
+            allowed.update({WorkflowState.REJECTED, WorkflowState.ANALYZING})
+        if callback.status == "APPROVED":
+            allowed.update(
+                {
+                    WorkflowState.APPROVED,
+                    WorkflowState.EXECUTING,
+                    WorkflowState.VERIFYING,
+                    WorkflowState.ROLLING_BACK,
+                    WorkflowState.COMPLETED,
+                    WorkflowState.FAILED,
+                    WorkflowState.NEEDS_ATTENTION,
+                }
+            )
+        if change.status not in allowed:
+            raise WorkflowPermanentError("CHANGE_NOT_AWAITING_DECISION")
+        if record.approval_expires_at is None or callback.decided_at >= record.approval_expires_at:
+            raise WorkflowPermanentError("APPROVAL_DECISION_EXPIRED")
+        record = await self._update_record(
+            record, pending_decision=callback, recovery_due_at=self._clock()
+        )
+        return await self._resume_pending(record)
+
+    async def recover_due(self) -> None:
+        records = await _run_sync(self._workflows.list_due, self._clock(), limit=10)
+
+        async def recover(record: WorkflowExecutionRecord) -> None:
+            try:
+                await self._resume_pending(record)
+            except WorkflowTransientError as error:
+                self._logger.warning(
+                    "workflow_recovery_deferred",
+                    workflow_id=record.workflow_execution_id,
+                    error_code=error.code,
+                )
+            except Exception:
+                self._logger.exception(
+                    "workflow_recovery_failed", workflow_id=record.workflow_execution_id
+                )
+
+        await asyncio.gather(*(recover(record) for record in records))
+
+    async def recovery_loop(self) -> None:
+        while True:
+            try:
+                await self.recover_due()
+            except Exception:
+                self._logger.exception("workflow_recovery_query_failed")
+            await asyncio.sleep(_RECOVERY_INTERVAL)
+
+    async def _resume_pending(self, record: WorkflowExecutionRecord) -> WorkflowExecutionRecord:
+        now = self._clock()
+        if record.recovery_due_at is None or record.recovery_due_at > now:
+            return record
+        lease_id = uuid4().hex
+        try:
+            record = await self._update_record(
+                record, lease_id=lease_id, recovery_due_at=now + _LEASE_DURATION
+            )
+        except WorkflowConflictError:
+            return await _run_sync(
+                self._workflows.get,
+                record.tenant_id,
+                record.change_id,
+                record.workflow_execution_id,
+            )
+        try:
+            async with asyncio.timeout(_WORKER_TIMEOUT):
+                return await self._apply_decision(record)
+        except Exception as error:
+            current = await _run_sync(
+                self._workflows.get,
+                record.tenant_id,
+                record.change_id,
+                record.workflow_execution_id,
+            )
+            if current.lease_id == lease_id:
+                # A timed-out request can still have an in-flight external operation.
+                due = self._clock() + _RECOVERY_RETRY
+                if isinstance(error, TimeoutError) and current.recovery_due_at is not None:
+                    due = current.recovery_due_at
+                await self._update_record(current, lease_id=None, recovery_due_at=due)
+            raise
+
+    async def _apply_decision(self, record: WorkflowExecutionRecord) -> WorkflowExecutionRecord:
+        callback = record.pending_decision
+        if callback is None:
+            raise RuntimeError("claimed workflow has no persisted decision")
+        change = await _run_sync(self._changes.get, record.tenant_id, record.change_id)
         if callback.status == "REJECTED":
             if change.status is WorkflowState.AWAITING_APPROVAL:
                 await self._transition(record, WorkflowState.REJECTED)
             return await self._terminal(record, WorkflowRuntimeStatus.FAILED, "APPROVAL_REJECTED")
         if callback.status == "CHANGES_REQUESTED":
-            if change.status is WorkflowState.AWAITING_APPROVAL:
-                change = await self._transition(record, WorkflowState.REJECTED)
-            if change.status is WorkflowState.REJECTED:
-                await self._transition(record, WorkflowState.ANALYZING)
-            return await self._set_runtime_status(
-                record,
-                WorkflowRuntimeStatus.ANALYZING,
-                last_error_code="APPROVAL_CHANGES_REQUESTED",
-            )
+            if record.approval_id == callback.approval_id:
+                if change.status is WorkflowState.AWAITING_APPROVAL:
+                    change = await self._transition(record, WorkflowState.REJECTED)
+                if change.status is WorkflowState.REJECTED:
+                    change = await self._transition(record, WorkflowState.ANALYZING)
+                record = await self._set_runtime_status(
+                    record,
+                    WorkflowRuntimeStatus.ANALYZING,
+                    last_error_code="APPROVAL_CHANGES_REQUESTED",
+                )
+            return await self._prepare_approval(record, change)
 
+        completed = {
+            WorkflowState.COMPLETED: WorkflowRuntimeStatus.COMPLETED,
+            WorkflowState.FAILED: WorkflowRuntimeStatus.FAILED,
+            WorkflowState.NEEDS_ATTENTION: WorkflowRuntimeStatus.NEEDS_ATTENTION,
+        }
+        if change.status in completed:
+            return await self._terminal(record, completed[change.status], record.last_error_code)
+        if record.status is WorkflowRuntimeStatus.ROLLING_BACK or change.status is (
+            WorkflowState.ROLLING_BACK
+        ):
+            return await self._rollback(record, record.last_error_code or "ROLLBACK_INTERRUPTED")
         if change.status is WorkflowState.AWAITING_APPROVAL:
             change = await self._transition(record, WorkflowState.APPROVED)
         if change.status is WorkflowState.APPROVED:
             change = await self._transition(record, WorkflowState.EXECUTING)
-        if change.status is not WorkflowState.EXECUTING:
+        if change.status is WorkflowState.EXECUTING:
+            if record.status is not WorkflowRuntimeStatus.EXECUTING:
+                record = await self._set_runtime_status(record, WorkflowRuntimeStatus.EXECUTING)
+            record = await self._capture_snapshots(record)
+            record = await self._execute_dag(record)
+            if any(task.status is WorkflowTaskStatus.FAILED for task in record.tasks):
+                return await self._rollback(
+                    record, record.last_error_code or "TOOL_EXECUTION_FAILED"
+                )
+            change = await self._transition(record, WorkflowState.VERIFYING)
+        if change.status is not WorkflowState.VERIFYING:
             raise WorkflowPermanentError("CHANGE_NOT_EXECUTABLE")
-        record = await self._set_runtime_status(record, WorkflowRuntimeStatus.EXECUTING)
-        record = await self._capture_snapshots(record)
-        record = await self._execute_dag(record)
-        if any(task.status is WorkflowTaskStatus.FAILED for task in record.tasks):
-            return await self._rollback(record, record.last_error_code or "TOOL_EXECUTION_FAILED")
-
-        await self._transition(record, WorkflowState.VERIFYING)
         record = await self._set_runtime_status(record, WorkflowRuntimeStatus.VERIFYING)
         verification_error = await self._verify(record)
         if verification_error is not None:
@@ -385,7 +577,7 @@ class WorkflowEngine:
         plan = self._require_plan(record)
         by_step = {task.step_id: task for task in record.tasks}
         steps = {step.step_id: step for step in plan.steps}
-        while True:
+        while not any(task.status is WorkflowTaskStatus.FAILED for task in by_step.values()):
             pending = [
                 task for task in by_step.values() if task.status is WorkflowTaskStatus.PENDING
             ]
@@ -401,9 +593,15 @@ class WorkflowEngine:
             ]
             if not ready:
                 raise WorkflowPermanentError("DAG_PROGRESS_BLOCKED")
-            results = await asyncio.gather(
-                *(self._execute_task(record, task, steps[task.step_id]) for task in ready)
+            outcomes = await asyncio.gather(
+                *(self._execute_task(record, task, steps[task.step_id]) for task in ready),
+                return_exceptions=True,
             )
+            results: list[WorkflowTaskRecord] = []
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                results.append(outcome)
             for result in results:
                 by_step[result.step_id] = result
             record = await self._update_record(
@@ -418,8 +616,6 @@ class WorkflowEngine:
                     None,
                 ),
             )
-            if any(task.status is WorkflowTaskStatus.FAILED for task in results):
-                break
         return record
 
     async def _execute_task(
@@ -443,6 +639,14 @@ class WorkflowEngine:
                     requested_at=self._clock(),
                     request_id=f"req_{uuid4().hex}",
                 )
+                try:
+                    applied = PatchExecutionOutput.model_validate(result.output)
+                except ValidationError as error:
+                    raise DependencyCallError(
+                        "INVALID_MUTATION_RECEIPT", transient=False
+                    ) from error
+                if applied.idempotency_key != step.idempotency_key:
+                    raise DependencyCallError("MUTATION_RECEIPT_SCOPE_MISMATCH", transient=False)
                 await self._record_audit(
                     record,
                     event_type="WORKFLOW_STEP_SUCCEEDED",
@@ -451,6 +655,7 @@ class WorkflowEngine:
                     output_document={
                         "execution_id": result.execution_id,
                         "output_hash": result.output_hash,
+                        "configuration_hash": applied.configuration_hash,
                         "replayed": result.replayed,
                     },
                     status=AuditStatus.SUCCESS,
@@ -463,11 +668,14 @@ class WorkflowEngine:
                         "attempt_count": attempt,
                         "execution_id": result.execution_id,
                         "output_hash": result.output_hash,
+                        "applied_configuration_hash": applied.configuration_hash,
                         "error_code": None,
                         "updated_at": self._clock(),
                     }
                 )
             except DependencyCallError as error:
+                if error.code == "EXECUTION_IN_PROGRESS":
+                    raise WorkflowTransientError(error.code) from error
                 if self._retry.should_retry(transient=error.transient, attempt=attempt):
                     await self._record_audit(
                         record,
@@ -511,9 +719,12 @@ class WorkflowEngine:
             return_exceptions=True,
         )
         for task, result in zip(record.tasks, results, strict=True):
+            if isinstance(result, DependencyCallError):
+                if result.transient:
+                    raise WorkflowTransientError(result.code) from result
+                return result.code
             if isinstance(result, BaseException):
-                code = result.code if isinstance(result, DependencyCallError) else "VERIFY_FAILED"
-                return code
+                raise result
             if not result:
                 return f"{task.system_id.upper()}_VERIFICATION_FAILED"
         return None
@@ -561,19 +772,31 @@ class WorkflowEngine:
         self, record: WorkflowExecutionRecord, original_error: str
     ) -> WorkflowExecutionRecord:
         change = await _run_sync(self._changes.get, record.tenant_id, record.change_id)
-        if change.status in {WorkflowState.EXECUTING, WorkflowState.VERIFYING}:
-            await self._transition(record, WorkflowState.ROLLING_BACK)
         record = await self._set_runtime_status(
             record,
             WorkflowRuntimeStatus.ROLLING_BACK,
             last_error_code=original_error,
         )
+        if change.status in {WorkflowState.EXECUTING, WorkflowState.VERIFYING}:
+            await self._transition(record, WorkflowState.ROLLING_BACK)
         plan = self._require_plan(record)
-        order = {step.step_id: step.order for step in plan.steps}
+        steps = {step.step_id: step for step in plan.steps}
         by_step = {task.step_id: task for task in record.tasks}
         rollback_failed = False
-        for task in sorted(record.tasks, key=lambda item: order[item.step_id], reverse=True):
-            if task.snapshot_id is None or task.snapshot_hash is None:
+        for task in sorted(record.tasks, key=lambda item: steps[item.step_id].order, reverse=True):
+            if task.status in {WorkflowTaskStatus.ROLLED_BACK, WorkflowTaskStatus.ROLLBACK_SKIPPED}:
+                continue
+            if task.status is WorkflowTaskStatus.ROLLBACK_FAILED:
+                rollback_failed = True
+                continue
+            if task.status is WorkflowTaskStatus.PENDING:
+                by_step[task.step_id] = task.model_copy(
+                    update={
+                        "status": WorkflowTaskStatus.ROLLBACK_SKIPPED,
+                        "updated_at": self._clock(),
+                    }
+                )
+            elif task.snapshot_id is None or task.snapshot_hash is None:
                 rollback_failed = True
                 by_step[task.step_id] = WorkflowTaskRecord.model_validate(
                     {
@@ -583,74 +806,97 @@ class WorkflowEngine:
                         "updated_at": self._clock(),
                     }
                 )
-                continue
-            try:
-                await self._sandboxes.restore(
-                    system=task.system_id,
-                    tenant_id=record.tenant_id,
-                    snapshot_id=task.snapshot_id,
-                    request_id=f"req_{uuid4().hex}",
+            else:
+                restored = await self._restore_task(
+                    record, task, steps[task.step_id], task.snapshot_id, task.snapshot_hash
                 )
-                restored_hash = await self._sandboxes.configuration_hash(
-                    system=task.system_id,
-                    tenant_id=record.tenant_id,
-                    request_id=f"req_{uuid4().hex}",
-                )
-                if restored_hash != task.snapshot_hash:
-                    raise DependencyCallError("RESTORE_HASH_MISMATCH", transient=False)
-                by_step[task.step_id] = WorkflowTaskRecord.model_validate(
-                    {
-                        **task.model_dump(mode="python"),
-                        "status": WorkflowTaskStatus.ROLLED_BACK,
-                        "error_code": None,
-                        "updated_at": self._clock(),
-                    }
-                )
-                await self._record_audit(
-                    record,
-                    event_type="WORKFLOW_ROLLBACK_SUCCEEDED",
-                    action="restore_snapshot",
-                    input_document={
-                        "snapshot_id": task.snapshot_id,
-                        "system_id": task.system_id,
-                    },
-                    output_document={"configuration_hash": restored_hash},
-                    status=AuditStatus.SUCCESS,
-                    summary=f"{task.system_id} snapshot restored and hash verified.",
-                )
-            except DependencyCallError as error:
-                rollback_failed = True
-                by_step[task.step_id] = WorkflowTaskRecord.model_validate(
-                    {
-                        **task.model_dump(mode="python"),
-                        "status": WorkflowTaskStatus.ROLLBACK_FAILED,
-                        "error_code": error.code,
-                        "updated_at": self._clock(),
-                    }
-                )
-                await self._record_audit(
-                    record,
-                    event_type="WORKFLOW_ROLLBACK_FAILED",
-                    action="restore_snapshot",
-                    input_document={"system_id": task.system_id},
-                    output_document={"error_code": error.code},
-                    status=AuditStatus.FAILURE,
-                    summary=f"{task.system_id} rollback requires operator attention.",
-                )
-        record = await self._update_record(
-            record,
-            tasks=tuple(by_step[task.step_id] for task in record.tasks),
-        )
+                by_step[task.step_id] = restored
+                rollback_failed |= restored.status is WorkflowTaskStatus.ROLLBACK_FAILED
+            record = await self._update_record(
+                record, tasks=tuple(by_step[item.step_id] for item in record.tasks)
+            )
         target = WorkflowState.NEEDS_ATTENTION if rollback_failed else WorkflowState.FAILED
         await self._transition(record, target)
-        return await self._terminal(
+        return await self._terminal(record, WorkflowRuntimeStatus(target.value), original_error)
+
+    async def _restore_task(
+        self,
+        record: WorkflowExecutionRecord,
+        task: WorkflowTaskRecord,
+        step: RemediationStep,
+        snapshot_id: str,
+        snapshot_hash: str,
+    ) -> WorkflowTaskRecord:
+        try:
+            if record.plan_hash is None:
+                raise WorkflowPermanentError("PLAN_MISSING")
+            if (
+                task.status is WorkflowTaskStatus.SUCCEEDED
+                and task.applied_configuration_hash is None
+            ):
+                raise DependencyCallError("ROLLBACK_RECEIPT_MISSING", transient=False)
+            result = await self._sandboxes.restore(
+                system=task.system_id,
+                tenant_id=record.tenant_id,
+                snapshot_id=snapshot_id,
+                request_id=f"req_{uuid4().hex}",
+                change_id=record.change_id,
+                plan_hash=record.plan_hash,
+                idempotency_key=step.idempotency_key,
+                expected_configuration_hash=task.applied_configuration_hash,
+            )
+            if result.configuration_hash != snapshot_hash:
+                raise DependencyCallError("RESTORE_HASH_MISMATCH", transient=False)
+        except DependencyCallError as error:
+            if error.transient:
+                raise WorkflowTransientError(error.code) from error
+            await self._record_audit(
+                record,
+                event_type=(
+                    "WORKFLOW_ROLLBACK_CONFLICT"
+                    if error.code == "rollback_conflict"
+                    else "WORKFLOW_ROLLBACK_FAILED"
+                ),
+                action="restore_snapshot",
+                input_document={"system_id": task.system_id},
+                output_document={"error_code": error.code},
+                status=AuditStatus.FAILURE,
+                summary=f"{task.system_id} rollback requires operator attention.",
+            )
+            return task.model_copy(
+                update={
+                    "status": WorkflowTaskStatus.ROLLBACK_FAILED,
+                    "error_code": error.code,
+                    "updated_at": self._clock(),
+                }
+            )
+        skipped = result.outcome == "no_mutation"
+        await self._record_audit(
             record,
-            (
-                WorkflowRuntimeStatus.NEEDS_ATTENTION
-                if rollback_failed
-                else WorkflowRuntimeStatus.FAILED
+            event_type="WORKFLOW_ROLLBACK_SKIPPED" if skipped else "WORKFLOW_ROLLBACK_SUCCEEDED",
+            action="restore_snapshot",
+            input_document={"snapshot_id": snapshot_id, "system_id": task.system_id},
+            output_document={
+                "configuration_hash": result.configuration_hash,
+                "outcome": result.outcome,
+            },
+            status=AuditStatus.SUCCESS,
+            summary=(
+                f"{task.system_id} had no recorded mutation."
+                if skipped
+                else f"{task.system_id} configuration matches the saved snapshot."
             ),
-            original_error,
+        )
+        return task.model_copy(
+            update={
+                "status": (
+                    WorkflowTaskStatus.ROLLBACK_SKIPPED
+                    if skipped
+                    else WorkflowTaskStatus.ROLLED_BACK
+                ),
+                "error_code": None,
+                "updated_at": self._clock(),
+            }
         )
 
     async def _dead_letter(
@@ -722,6 +968,9 @@ class WorkflowEngine:
             status=status,
             last_error_code=error_code,
             completed_at=self._clock(),
+            pending_decision=None,
+            recovery_due_at=None,
+            lease_id=None,
         )
 
     async def _update_record(

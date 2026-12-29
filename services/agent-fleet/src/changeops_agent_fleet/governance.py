@@ -403,10 +403,14 @@ class GovernanceService:
         self._memory_retriever = memory_retriever
         self._identity_resolver = identity_resolver
 
-    async def prepare(self, event: ChangeEvent) -> tuple[EvidenceItem, ...]:
-        screening = await self._prompt_guard.screen(event.change.summary)
-        if screening.blocked:
-            raise PromptBlockedError(screening)
+    async def prepare(
+        self, event: ChangeEvent, *, revision_feedback: str | None = None
+    ) -> tuple[EvidenceItem, ...]:
+        for content in (event.change.summary, revision_feedback):
+            if content is not None:
+                screening = await self._prompt_guard.screen(content)
+                if screening.blocked:
+                    raise PromptBlockedError(screening)
         return await self._memory_retriever.retrieve(event)
 
     def identity_reference(self, tenant_id: str, agent_id: str) -> str:

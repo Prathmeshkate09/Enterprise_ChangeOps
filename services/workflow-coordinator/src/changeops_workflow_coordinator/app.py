@@ -49,6 +49,13 @@ from changeops_workflow_coordinator.subscriber import (
     WorkflowSubscriber,
 )
 
+_INTERNAL_WORKFLOW_FIELDS = {
+    "pending_decision",
+    "last_revision_request",
+    "recovery_due_at",
+    "lease_id",
+}
+
 
 def _change_repository(settings: Settings) -> ChangeStateRepository:
     if settings.persistence_backend is PersistenceBackend.MEMORY:
@@ -129,9 +136,15 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(subscriber.ensure_ready)
         subscriber.start(asyncio.get_running_loop())
+        recovery = asyncio.create_task(engine.recovery_loop())
         try:
             yield
         finally:
+            recovery.cancel()
+            try:
+                await recovery
+            except asyncio.CancelledError:
+                pass
             await asyncio.to_thread(subscriber.stop)
 
     app = FastAPI(
@@ -188,6 +201,7 @@ def create_app(
     @app.get(
         "/v1/workflows/{workflow_execution_id}",
         response_model=WorkflowExecutionRecord,
+        response_model_exclude=_INTERNAL_WORKFLOW_FIELDS,
         tags=["workflows"],
     )
     async def get_workflow(
@@ -208,6 +222,7 @@ def create_app(
     @app.post(
         "/internal/v1/approval-callbacks",
         response_model=WorkflowExecutionRecord,
+        response_model_exclude=_INTERNAL_WORKFLOW_FIELDS,
         tags=["internal"],
     )
     async def approval_callback(

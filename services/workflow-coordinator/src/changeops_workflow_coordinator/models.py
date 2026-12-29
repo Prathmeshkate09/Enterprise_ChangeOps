@@ -40,6 +40,7 @@ class WorkflowTaskStatus(StrEnum):
     SUCCEEDED = "SUCCEEDED"
     FAILED = "FAILED"
     ROLLED_BACK = "ROLLED_BACK"
+    ROLLBACK_SKIPPED = "ROLLBACK_SKIPPED"
     ROLLBACK_FAILED = "ROLLBACK_FAILED"
 
 
@@ -52,6 +53,7 @@ class WorkflowTaskRecord(WorkflowModel):
     snapshot_hash: Sha256Digest | None = None
     execution_id: NonEmptyStr | None = None
     output_hash: Sha256Digest | None = None
+    applied_configuration_hash: Sha256Digest | None = None
     error_code: NonEmptyStr | None = None
     updated_at: AwareDatetime
 
@@ -68,6 +70,24 @@ class WorkflowTaskRecord(WorkflowModel):
         ):
             raise ValueError("failed workflow tasks require an error code")
         return self
+
+
+class ApprovalCallbackRequest(WorkflowModel):
+    tenant_id: NonEmptyStr
+    change_id: NonEmptyStr
+    approval_id: NonEmptyStr
+    plan_hash: Sha256Digest
+    plan_version: int = Field(ge=1)
+    status: Literal["APPROVED", "REJECTED", "CHANGES_REQUESTED"]
+    decided_at: AwareDatetime
+    revision_feedback: NonEmptyStr | None = None
+
+    def matches_decision(self, other: ApprovalCallbackRequest | None) -> bool:
+        # The gateway can return its transaction timestamp before the Firestore
+        # server timestamp is visible to a later retry.
+        return other is not None and self.model_dump(exclude={"decided_at"}) == (
+            other.model_dump(exclude={"decided_at"})
+        )
 
 
 class WorkflowExecutionRecord(WorkflowModel):
@@ -88,12 +108,25 @@ class WorkflowExecutionRecord(WorkflowModel):
     started_at: AwareDatetime
     updated_at: AwareDatetime
     completed_at: AwareDatetime | None = None
+    pending_decision: ApprovalCallbackRequest | None = None
+    last_revision_request: ApprovalCallbackRequest | None = None
+    recovery_due_at: AwareDatetime | None = None
+    lease_id: NonEmptyStr | None = None
     version: int = Field(ge=1)
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> WorkflowExecutionRecord:
         if self.event.tenant_id != self.tenant_id or self.event.event_id != self.event_id:
             raise ValueError("workflow event scope must match the workflow record")
+        for decision in (self.pending_decision, self.last_revision_request):
+            if decision is not None and (
+                decision.tenant_id != self.tenant_id or decision.change_id != self.change_id
+            ):
+                raise ValueError("approval decision scope must match the workflow record")
+        if (self.pending_decision is None) != (self.recovery_due_at is None):
+            raise ValueError("pending decisions and recovery scheduling must agree")
+        if self.lease_id is not None and self.pending_decision is None:
+            raise ValueError("only pending decisions can hold a lease")
         if self.updated_at < self.started_at:
             raise ValueError("workflow updated_at cannot precede started_at")
         if (self.plan is None) != (self.plan_hash is None):
@@ -118,16 +151,6 @@ class WorkflowExecutionRecord(WorkflowModel):
         if terminal != (self.completed_at is not None):
             raise ValueError("terminal workflow status and completed_at must agree")
         return self
-
-
-class ApprovalCallbackRequest(WorkflowModel):
-    tenant_id: NonEmptyStr
-    change_id: NonEmptyStr
-    approval_id: NonEmptyStr
-    plan_hash: Sha256Digest
-    plan_version: int = Field(ge=1)
-    status: Literal["APPROVED", "REJECTED", "CHANGES_REQUESTED"]
-    decided_at: AwareDatetime
 
 
 class DeadLetterRecord(WorkflowModel):

@@ -1,5 +1,6 @@
 from typing import Any
 
+import pytest
 from changeops_agent_fleet.app import create_app
 from changeops_agent_fleet.evidence import StaticEvidenceProvider
 from changeops_contracts import FleetAnalysisRequest
@@ -76,9 +77,11 @@ def test_analysis_endpoint_returns_structured_result(
     assert len(response.json()["remediation_proposals"]) == 3
 
 
+@pytest.mark.parametrize("input_field", ["event_summary", "revision_feedback"])
 def test_analysis_blocks_prompt_injection_before_agent_execution(
     golden_request: FleetAnalysisRequest,
     evidence_payloads: dict[str, dict[str, Any]],
+    input_field: str,
 ) -> None:
     malicious_event = golden_request.event.model_copy(
         update={
@@ -92,7 +95,11 @@ def test_analysis_blocks_prompt_injection_before_agent_execution(
             )
         }
     )
-    request = golden_request.model_copy(update={"event": malicious_event})
+    request = golden_request.model_copy(
+        update={"event": malicious_event}
+        if input_field == "event_summary"
+        else {"revision_feedback": malicious_event.change.summary}
+    )
     app = create_app(
         settings=Settings(agent_model_mode="fake"),
         evidence_provider=StaticEvidenceProvider(evidence_payloads),
@@ -101,7 +108,7 @@ def test_analysis_blocks_prompt_injection_before_agent_execution(
     with TestClient(app) as client:
         response = client.post(
             "/v1/analyses",
-            headers={"X-Tenant-ID": malicious_event.tenant_id},
+            headers={"X-Tenant-ID": request.event.tenant_id},
             json=request.model_dump(mode="json"),
         )
 

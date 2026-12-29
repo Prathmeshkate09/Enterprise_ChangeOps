@@ -8,8 +8,10 @@ from threading import RLock
 from typing import Protocol
 
 from changeops_contracts import (
+    ActorType,
     Approval,
     AuditEvent,
+    AuditStatus,
     PolicyDecision,
     RemediationPlan,
     ToolIntent,
@@ -26,12 +28,62 @@ from changeops_tool_gateway.errors import (
     GatewayNotFoundError,
 )
 from changeops_tool_gateway.models import (
+    ApprovalDelivery,
     ApprovalRequestRecord,
     ApprovalRequestStatus,
     ExecutionReservation,
     ToolExecutionRecord,
     ToolExecutionStatus,
 )
+
+CALLBACK_LEASE = timedelta(seconds=60)
+
+
+def decision_audit(record: ApprovalRequestRecord) -> AuditEvent:
+    if record.decided_by is None or record.decided_at is None:
+        raise ValueError("Decision audit requires a final decision.")
+    event_type = {
+        ApprovalRequestStatus.APPROVED: "APPROVAL_GRANTED",
+        ApprovalRequestStatus.REJECTED: "APPROVAL_REJECTED",
+        ApprovalRequestStatus.CHANGES_REQUESTED: "APPROVAL_CHANGES_REQUESTED",
+    }[record.status]
+    return AuditEvent(
+        audit_event_id=f"audit_decision_{callback_key(record.tenant_id, record.approval_id)}",
+        tenant_id=record.tenant_id,
+        change_id=record.change_id,
+        trace_id=f"approval:{record.approval_id}",
+        event_type=event_type,
+        actor_type=ActorType.USER,
+        actor_id=record.decided_by,
+        resource=f"approvals/{record.approval_id}",
+        action=event_type.lower(),
+        input_hash=sha256_digest(
+            {
+                "approval_id": record.approval_id,
+                "plan_hash": record.plan_hash,
+                "scope": record.scope,
+            }
+        ),
+        output_hash=sha256_digest(record),
+        status=AuditStatus.SUCCESS,
+        redacted_summary=f"Exact-plan sandbox approval decision: {record.status.value}.",
+        created_at=record.decided_at,
+    )
+
+
+def callback_key(tenant_id: str, approval_id: str) -> str:
+    return sha256_digest({"tenant_id": tenant_id, "approval_id": approval_id})[7:]
+
+
+def finish_delivery(
+    delivery: ApprovalDelivery, now: datetime, error_code: str | None
+) -> ApprovalDelivery:
+    if error_code is None:
+        return delivery.model_copy(update={"delivered_at": now, "last_error_code": None})
+    if error_code == "APPROVAL_CALLBACK_SCOPE_MISMATCH":
+        return delivery.model_copy(update={"stopped_at": now, "last_error_code": error_code})
+    delay = timedelta(seconds=min(300, 2 ** min(delivery.attempts, 9)))
+    return delivery.model_copy(update={"due_at": now + delay, "last_error_code": error_code})
 
 
 def same_approval_request(current: ApprovalRequestRecord, candidate: ApprovalRequestRecord) -> bool:
@@ -89,7 +141,16 @@ class GovernanceRepository(Protocol):
         decided_by_roles: tuple[UserRole, ...],
         comment: str,
         decided_at: datetime,
+        enqueue_callback: bool,
     ) -> ApprovalRequestRecord: ...
+
+    def list_due_callbacks(self, now: datetime, *, limit: int) -> tuple[ApprovalDelivery, ...]: ...
+    def reserve_callback(
+        self, tenant_id: str, approval_id: str, *, now: datetime
+    ) -> ApprovalDelivery | None: ...
+    def finish_callback(
+        self, delivery: ApprovalDelivery, *, now: datetime, error_code: str | None
+    ) -> None: ...
 
     def reserve_execution(
         self,
@@ -138,6 +199,7 @@ class InMemoryGovernanceRepository:
         self._executions: dict[tuple[str, str], ToolExecutionRecord] = {}
         self._execution_ids: dict[tuple[str, str], str] = {}
         self._audit: dict[tuple[str, str], AuditEvent] = {}
+        self._callbacks: dict[str, ApprovalDelivery] = {}
 
     def check_ready(self) -> None:
         return None
@@ -200,6 +262,7 @@ class InMemoryGovernanceRepository:
         decided_by_roles: tuple[UserRole, ...],
         comment: str,
         decided_at: datetime,
+        enqueue_callback: bool,
     ) -> ApprovalRequestRecord:
         with self._lock:
             current = self.get_approval_request(tenant_id, approval_id)
@@ -212,6 +275,11 @@ class InMemoryGovernanceRepository:
                     decided_by_roles=decided_by_roles,
                     comment=comment,
                 ):
+                    if enqueue_callback:
+                        self._callbacks.setdefault(
+                            callback_key(tenant_id, approval_id),
+                            ApprovalDelivery(decision=current, due_at=decided_at),
+                        )
                     return current
                 raise GatewayConflictError("Approval request already has a final decision.")
             if current.version != expected_version:
@@ -235,8 +303,58 @@ class InMemoryGovernanceRepository:
                     "version": current.version + 1,
                 }
             )
+            self.record_audit(decision_audit(updated))
             self._approvals[(tenant_id, approval_id)] = updated
+            if enqueue_callback:
+                self._callbacks[callback_key(tenant_id, approval_id)] = ApprovalDelivery(
+                    decision=updated, due_at=decided_at
+                )
             return updated
+
+    def list_due_callbacks(self, now: datetime, *, limit: int) -> tuple[ApprovalDelivery, ...]:
+        with self._lock:
+            return tuple(
+                sorted(
+                    (
+                        job
+                        for job in self._callbacks.values()
+                        if job.delivered_at is None and job.stopped_at is None and job.due_at <= now
+                    ),
+                    key=lambda job: job.due_at,
+                )[:limit]
+            )
+
+    def reserve_callback(
+        self, tenant_id: str, approval_id: str, *, now: datetime
+    ) -> ApprovalDelivery | None:
+        key = callback_key(tenant_id, approval_id)
+        with self._lock:
+            current = self._callbacks.get(key)
+            if (
+                current is None
+                or current.delivered_at is not None
+                or current.stopped_at is not None
+                or current.due_at > now
+            ):
+                return None
+            leased = current.model_copy(
+                update={
+                    "attempts": current.attempts + 1,
+                    "due_at": now + CALLBACK_LEASE,
+                }
+            )
+            self._callbacks[key] = leased
+            return leased
+
+    def finish_callback(
+        self, delivery: ApprovalDelivery, *, now: datetime, error_code: str | None
+    ) -> None:
+        key = callback_key(delivery.decision.tenant_id, delivery.decision.approval_id)
+        with self._lock:
+            current = self._callbacks[key]
+            if current != delivery:
+                raise RuntimeError("Approval callback reservation is stale.")
+            self._callbacks[key] = finish_delivery(current, now, error_code)
 
     def reserve_execution(
         self,

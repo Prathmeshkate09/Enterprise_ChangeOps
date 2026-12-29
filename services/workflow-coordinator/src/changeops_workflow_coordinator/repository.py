@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from threading import RLock
 from typing import Protocol
 
@@ -21,6 +22,7 @@ class WorkflowRepository(Protocol):
     def update(
         self, record: WorkflowExecutionRecord, *, expected_version: int
     ) -> WorkflowExecutionRecord: ...
+    def list_due(self, now: datetime, *, limit: int) -> tuple[WorkflowExecutionRecord, ...]: ...
 
     def record_dead_letter(self, record: DeadLetterRecord) -> DeadLetterRecord: ...
 
@@ -68,6 +70,16 @@ class InMemoryWorkflowRepository:
                 raise WorkflowConflictError
             self._workflows[key] = record
             return record
+
+    def list_due(self, now: datetime, *, limit: int) -> tuple[WorkflowExecutionRecord, ...]:
+        with self._lock:
+            due = [
+                (row.recovery_due_at, row.workflow_execution_id, row)
+                for row in self._workflows.values()
+                if row.recovery_due_at is not None and row.recovery_due_at <= now
+            ]
+            due.sort(key=lambda candidate: (candidate[0], candidate[1]))
+            return tuple(row for _, _, row in due[:limit])
 
     def record_dead_letter(self, record: DeadLetterRecord) -> DeadLetterRecord:
         key = (record.tenant_id, record.dead_letter_id)

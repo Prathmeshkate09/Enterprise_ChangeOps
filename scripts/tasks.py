@@ -83,6 +83,7 @@ def lint() -> None:
             "services/event-gateway/src",
             "services/tool-gateway/src",
             "services/workflow-coordinator/src",
+            "conftest.py",
             "scripts",
         ]
     )
@@ -90,10 +91,11 @@ def lint() -> None:
     run([npm, "run", "typecheck"])
 
 
-def test() -> None:
+def test(*, require_firestore: bool = False) -> None:
     uv = executable("uv")
     npm = executable("npm")
-    run([uv, "run", "pytest"])
+    pytest_args = ["--require-firestore", "--verbose"] if require_firestore else []
+    run([uv, "run", "pytest", *pytest_args])
     run([npm, "run", "test"])
 
 
@@ -474,12 +476,19 @@ def main() -> None:
             "clean",
         ),
     )
+    parser.add_argument(
+        "--require-firestore",
+        action="store_true",
+        help="Require loopback Firestore integration tests for the test task.",
+    )
     args = parser.parse_args()
+    if args.require_firestore and args.task != "test":
+        parser.error("--require-firestore applies only to the test task")
 
     actions = {
         "setup": setup,
         "lint": lint,
-        "test": test,
+        "test": lambda: test(require_firestore=args.require_firestore),
         "audit": audit,
         "build": build,
         "sandbox-check": sandbox_check,

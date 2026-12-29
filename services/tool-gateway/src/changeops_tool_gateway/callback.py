@@ -19,11 +19,6 @@ class ApprovalCallbackNotifier(Protocol):
     async def notify(self, record: ApprovalRequestRecord) -> None: ...
 
 
-class NoopApprovalCallbackNotifier:
-    async def notify(self, record: ApprovalRequestRecord) -> None:
-        del record
-
-
 class HttpApprovalCallbackNotifier:
     def __init__(
         self,
@@ -59,9 +54,22 @@ class HttpApprovalCallbackNotifier:
                     "plan_version": record.plan_version,
                     "status": record.status.value,
                     "decided_at": record.decided_at.isoformat(),
+                    **(
+                        {"revision_feedback": record.comment}
+                        if record.status.value == "CHANGES_REQUESTED"
+                        else {}
+                    ),
                 },
             )
-            if response.status_code >= 400:
+            if not response.is_success:
+                # A mismatched old revision can never become deliverable. Other
+                # failures, including authentication and outages, remain retryable.
+                if response.status_code == 409:
+                    body = response.json()
+                    if isinstance(body, dict) and body.get("code") == (
+                        "APPROVAL_CALLBACK_SCOPE_MISMATCH"
+                    ):
+                        raise ApprovalCallbackDeliveryError("APPROVAL_CALLBACK_SCOPE_MISMATCH")
                 raise ApprovalCallbackDeliveryError
         except ApprovalCallbackDeliveryError:
             raise

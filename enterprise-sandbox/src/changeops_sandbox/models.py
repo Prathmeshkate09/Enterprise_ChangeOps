@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, model_validator
 
@@ -113,6 +113,17 @@ class RestoreResult(SandboxModel):
     snapshot_id: NonEmptyStr
     configuration_hash: Sha256Digest
     restored: bool
+
+
+class GuardedRestoreRequest(SandboxModel):
+    change_id: NonEmptyStr
+    plan_hash: Sha256Digest
+    idempotency_key: NonEmptyStr
+    expected_configuration_hash: Sha256Digest | None = None
+
+
+class GuardedRestoreResult(RestoreResult):
+    outcome: Literal["restored", "already_restored", "no_mutation"]
 
 
 class VerificationRequest(SandboxModel):

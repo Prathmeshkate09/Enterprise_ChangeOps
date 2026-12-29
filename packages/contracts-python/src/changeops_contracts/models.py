@@ -458,6 +458,7 @@ class AgentInvocationRecord(ContractModel):
 class FleetAnalysisRequest(ContractModel):
     change_id: NonEmptyStr
     event: ChangeEvent
+    revision_feedback: NonEmptyStr | None = None
 
 
 class FleetAnalysisResult(ContractModel):

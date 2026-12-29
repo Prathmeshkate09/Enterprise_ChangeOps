@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -19,10 +18,8 @@ from changeops_contracts import (
     sha256_digest,
 )
 from changeops_persistence import ChangeNotFoundError, FirestoreChangeStateRepository
+from google.auth.credentials import AnonymousCredentials
 from google.cloud.firestore_v1 import Client
-
-if not os.environ.get("FIRESTORE_EMULATOR_HOST"):
-    pytest.skip("FIRESTORE_EMULATOR_HOST is not configured", allow_module_level=True)
 
 
 def make_change(tenant_id: str) -> ChangeRecord:
@@ -72,13 +69,15 @@ def make_audit(change: ChangeRecord) -> AuditEvent:
     )
 
 
-def repository() -> FirestoreChangeStateRepository:
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "changeops-local")
-    database = os.environ.get("FIRESTORE_DATABASE", "(default)")
-    return FirestoreChangeStateRepository.from_project(project, database)
-
-
+@pytest.mark.firestore
 def test_firestore_state_survives_repository_recreation_and_rejects_cross_tenant_read() -> None:
+    project = f"demo-persistence-{uuid4().hex[:12]}"
+
+    def repository() -> FirestoreChangeStateRepository:
+        return FirestoreChangeStateRepository(
+            Client(project=project, credentials=AnonymousCredentials())
+        )
+
     tenant_id = f"tenant_{uuid4().hex}"
     change = make_change(tenant_id)
     audit = make_audit(change)
@@ -107,10 +106,8 @@ def test_firestore_state_survives_repository_recreation_and_rejects_cross_tenant
     restarted_repository.commit_transition(updated, transition_audit, expected_version=1)
 
     second_restart = repository()
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "changeops-local")
-    database = os.environ.get("FIRESTORE_DATABASE", "(default)")
     raw_change = (
-        Client(project=project, database=database)
+        Client(project=project, credentials=AnonymousCredentials())
         .collection("tenants")
         .document(tenant_id)
         .collection("changes")

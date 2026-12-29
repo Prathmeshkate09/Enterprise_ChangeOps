@@ -108,13 +108,10 @@ class ToolAdapterError(GatewayError):
 
 
 class ApprovalCallbackDeliveryError(GatewayError):
-    def __init__(self) -> None:
+    def __init__(self, code: str = "APPROVAL_CALLBACK_UNAVAILABLE") -> None:
         super().__init__(
-            code="APPROVAL_CALLBACK_UNAVAILABLE",
+            code=code,
             title="Approval callback unavailable",
-            detail=(
-                "The decision was stored, but the durable workflow callback could not be "
-                "delivered. Retry the identical decision request."
-            ),
+            detail=("The workflow callback could not be delivered."),
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )

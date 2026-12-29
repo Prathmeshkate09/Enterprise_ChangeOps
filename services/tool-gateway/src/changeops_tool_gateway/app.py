@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Annotated, Any, ParamSpec, TypeVar, cast
@@ -56,9 +58,9 @@ from starlette.responses import Response
 from changeops_tool_gateway.callback import (
     ApprovalCallbackNotifier,
     HttpApprovalCallbackNotifier,
-    NoopApprovalCallbackNotifier,
 )
 from changeops_tool_gateway.errors import (
+    ApprovalCallbackDeliveryError,
     ApprovalRequiredError,
     AuthenticationError,
     AuthorizationError,
@@ -314,14 +316,74 @@ def create_app(
             service_auth=service_auth,
         )
     else:
-        callback_notifier = NoopApprovalCallbackNotifier()
+        callback_notifier = None
     configure_logging(resolved.log_level)
     logger = get_logger("tool-gateway")
+
+    async def deliver_callback(record: ApprovalRequestRecord) -> None:
+        if callback_notifier is None:
+            return
+        delivery = await _run_sync(
+            governance.reserve_callback, record.tenant_id, record.approval_id, now=now()
+        )
+        if delivery is None:
+            return
+        try:
+            async with asyncio.timeout(40):
+                await callback_notifier.notify(delivery.decision)
+        except (ApprovalCallbackDeliveryError, TimeoutError) as error:
+            code = (
+                error.code
+                if isinstance(error, ApprovalCallbackDeliveryError)
+                else ("APPROVAL_CALLBACK_UNAVAILABLE")
+            )
+            await _run_sync(
+                governance.finish_callback,
+                delivery,
+                now=now(),
+                error_code=code,
+            )
+            logger.warning(
+                "approval_callback_not_delivered", approval_id=record.approval_id, error_code=code
+            )
+        else:
+            await _run_sync(governance.finish_callback, delivery, now=now(), error_code=None)
+
+    async def recover_callbacks() -> None:
+        async def attempt(record: ApprovalRequestRecord) -> None:
+            try:
+                await deliver_callback(record)
+            except Exception:
+                logger.exception(
+                    "approval_callback_recovery_failed", approval_id=record.approval_id
+                )
+
+        while True:
+            await asyncio.sleep(1)
+            try:
+                due = await _run_sync(governance.list_due_callbacks, now(), limit=10)
+                await asyncio.gather(*(attempt(job.decision) for job in due))
+            except Exception:
+                logger.exception("approval_callback_queue_failed")
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        worker = asyncio.create_task(recover_callbacks()) if callback_notifier is not None else None
+        try:
+            yield
+        finally:
+            if worker is not None:
+                worker.cancel()
+                try:
+                    await worker
+                except asyncio.CancelledError:
+                    pass
 
     app = FastAPI(
         title="Enterprise ChangeOps Tool Gateway",
         version="0.5.0",
         description="Authenticated exact-plan approval and typed sandbox execution boundary.",
+        lifespan=lifespan,
     )
     app.state.identity_verifier = identity_verifier
     app.add_middleware(RequestIdMiddleware)
@@ -499,23 +561,9 @@ def create_app(
             decided_by_roles=identity.roles,
             comment=body.comment,
             decided_at=timestamp,
+            enqueue_callback=callback_notifier is not None,
         )
-        event_type = {
-            ApprovalRequestStatus.APPROVED: "APPROVAL_GRANTED",
-            ApprovalRequestStatus.REJECTED: "APPROVAL_REJECTED",
-            ApprovalRequestStatus.CHANGES_REQUESTED: "APPROVAL_CHANGES_REQUESTED",
-        }[target]
-        await _run_sync(
-            governance.record_audit,
-            _approval_audit(
-                identity=identity,
-                record=record,
-                event_type=event_type,
-                summary=f"Exact-plan sandbox approval decision: {target.value}.",
-                now=timestamp,
-            ),
-        )
-        await callback_notifier.notify(record)
+        await deliver_callback(record)
         return record
 
     @app.post(

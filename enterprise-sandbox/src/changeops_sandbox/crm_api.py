@@ -6,10 +6,11 @@ from changeops_sandbox.app_factory import TenantId, create_sandbox_app
 from changeops_sandbox.models import (
     CrmConfiguration,
     FieldPatchRequest,
+    GuardedRestoreRequest,
+    GuardedRestoreResult,
     PatchPreview,
     PatchResult,
     ResetResult,
-    RestoreResult,
     SnapshotRecord,
     VerificationCheck,
     VerificationRequest,
@@ -49,12 +50,14 @@ def create_app(store: ConfigurationStore[CrmConfiguration] | None = None) -> Fas
         return state.apply(tenant_id, request)
 
     @app.post(
-        "/v1/snapshots/{snapshot_id}/restore",
-        response_model=RestoreResult,
+        "/v1/snapshots/{snapshot_id}/restore-if-owned",
+        response_model=GuardedRestoreResult,
         tags=["change"],
     )
-    async def restore(snapshot_id: str, tenant_id: TenantId) -> RestoreResult:
-        return state.restore(tenant_id, snapshot_id)
+    async def restore(
+        snapshot_id: str, request: GuardedRestoreRequest, tenant_id: TenantId
+    ) -> GuardedRestoreResult:
+        return state.restore(tenant_id, snapshot_id, request)
 
     @app.post(
         "/v1/verification/synchronization",

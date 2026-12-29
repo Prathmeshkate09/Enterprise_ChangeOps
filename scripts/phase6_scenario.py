@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -356,17 +357,121 @@ def permanent_failure(run_id: str) -> None:
     assert dead_letters["count"] == 1
 
 
+def rollback_conflict_workflow(run_id: str) -> None:
+    """Use analytics retries as a window for an independent CRM write."""
+    tenant = f"tenant_phase6_rollback_conflict_{run_id}"
+    reset_tenant(tenant)
+    request_json(
+        "POST",
+        f"{SANDBOX_URLS['support']}/v1/admin/verification-failures",
+        tenant_id=tenant,
+        payload={"count": 1},
+    )
+    event = build_event(
+        tenant_id=tenant,
+        event_id=f"evt_phase6_rollback_conflict_{run_id}",
+        event_type="api.contract.changed",
+    )
+    change_id = str(publish(event)["change_id"])
+    waiting = wait_for_workflow(event, change_id, {"WAITING_APPROVAL"})
+    request_json(
+        "POST",
+        f"{SANDBOX_URLS['analytics']}/v1/admin/transient-failures",
+        tenant_id=tenant,
+        payload={"count": 2},
+    )
+    crm_url = SANDBOX_URLS["crm"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        approval = executor.submit(approve, waiting)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            current = request_json("GET", f"{crm_url}/v1/configuration", tenant_id=tenant)
+            if current["source_field"] == "customer_uuid":
+                break
+            time.sleep(0.02)
+        else:
+            raise TimeoutError("CRM did not execute before the independent write.")
+        request_json(
+            "POST",
+            f"{crm_url}/v1/patches/apply",
+            tenant_id=tenant,
+            payload={
+                "old_field": "customer_uuid",
+                "new_field": "operator_field",
+                "change_id": "independent_test_change",
+                "plan_hash": "sha256:" + "a" * 64,
+                "idempotency_key": f"independent:{run_id}",
+            },
+        )
+        independent = request_json("GET", f"{crm_url}/v1/configuration", tenant_id=tenant)
+        approval.result()
+
+    workflow_result = wait_for_workflow(event, change_id, {"NEEDS_ATTENTION"})
+    tasks = {task["system_id"]: task for task in workflow_result["tasks"]}
+    assert workflow_result["last_error_code"] in {
+        "SUPPORT_VERIFICATION_FAILED",
+        "CRM_VERIFICATION_FAILED",
+    }
+    assert tasks["crm"]["status"] == "ROLLBACK_FAILED"
+    assert tasks["crm"]["error_code"] == "rollback_conflict"
+    assert tasks["analytics"]["status"] == "ROLLED_BACK"
+    assert tasks["support"]["status"] == "ROLLED_BACK"
+    assert request_json("GET", f"{crm_url}/v1/configuration", tenant_id=tenant) == independent
+    for system, field in (("analytics", "source_field"), ("support", "lookup_field")):
+        configuration = request_json(
+            "GET", f"{SANDBOX_URLS[system]}/v1/configuration", tenant_id=tenant
+        )
+        assert configuration[field] == "customer_id"
+    audit = request_json("GET", f"{CONTROL_API_URL}/v1/changes/{change_id}/audit", tenant_id=tenant)
+    assert sum(item["event_type"] == "WORKFLOW_ROLLBACK_CONFLICT" for item in audit["items"]) == 1
+
+
 def main() -> None:
     run_id = os.environ.get("PHASE6_RUN_ID", uuid4().hex[:12])
     successful_workflow(run_id)
     rollback_workflow(run_id)
     permanent_failure(run_id)
+    revised_workflow(run_id)
+    rollback_conflict_workflow(run_id)
+    print("Conflict gate passed: CRM update preserved, Analytics and Support restored.")
     print(
         "Phase 6 gate passed: the workflow survived a coordinator restart, retried one "
         "transient failure, completed without duplicate writes, restored all snapshots "
-        "after a verification failure, and dead-lettered a permanent event once.",
+        "after a verification failure, dead-lettered a permanent event once, "
+        "and required fresh approval after a review request.",
         flush=True,
     )
+
+
+def revised_workflow(run_id: str) -> None:
+    tenant_id = f"tenant_phase6_revision_{run_id}"
+    reset_tenant(tenant_id)
+    event = build_event(
+        tenant_id=tenant_id,
+        event_id=f"evt_phase6_revision_{run_id}",
+        event_type="api.contract.changed",
+    )
+    accepted = publish(event)
+    change_id = str(accepted["change_id"])
+    original = wait_for_workflow(event, change_id, {"WAITING_APPROVAL"})
+    original_url = f"{TOOL_GATEWAY_URL}/v1/approvals/{original['approval_id']}"
+    token = approver_token(tenant_id)
+    review = {"expected_version": 1, "comment": "Recheck the mappings against the evidence."}
+    decision = request_json("POST", f"{original_url}/request-changes", token=token, payload=review)
+    assert decision["status"] == "CHANGES_REQUESTED"
+    revised = wait_for_workflow(event, change_id, {"WAITING_APPROVAL"})
+    assert revised["approval_id"] != original["approval_id"]
+    assert revised["plan_hash"] != original["plan_hash"]
+    assert revised["plan"]["version"] == original["plan"]["version"] + 1
+    assert_configuration(tenant_id, "customer_id")
+    request_json(
+        "POST", f"{original_url}/approve", token=token, payload=review, expected_status=409
+    )
+    request_json("POST", f"{original_url}/request-changes", token=token, payload=review)
+    assert workflow(event, change_id)["approval_id"] == revised["approval_id"]
+    approve(revised)
+    wait_for_workflow(event, change_id, {"COMPLETED"})
+    assert_configuration(tenant_id, "customer_uuid")
 
 
 if __name__ == "__main__":

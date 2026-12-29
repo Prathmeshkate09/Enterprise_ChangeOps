@@ -74,7 +74,7 @@ export async function decideApprovalAction(
     revalidatePath("/");
     return {
       status: "success",
-      message: "Decision recorded and workflow callback delivered.",
+      message: "Decision recorded. The workflow will update when it receives the decision.",
     };
   } catch (error) {
     console.error("control_tower_approval_action_failed", { tenantId, approvalId, error });

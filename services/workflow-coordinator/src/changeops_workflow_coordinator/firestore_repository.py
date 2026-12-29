@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, cast
 
 from google.cloud import firestore
-from google.cloud.firestore_v1 import Client
+from google.cloud.firestore_v1 import Client, FieldFilter
 
 from changeops_workflow_coordinator.errors import WorkflowConflictError, WorkflowNotFoundError
 from changeops_workflow_coordinator.models import DeadLetterRecord, WorkflowExecutionRecord
@@ -88,9 +89,33 @@ class FirestoreWorkflowRepository:
             document["started_at"] = current.started_at
             document["updated_at"] = firestore.SERVER_TIMESTAMP
             active.set(reference, document)
+            recovery = self._client.collection("workflow_recovery").document(
+                record.workflow_execution_id
+            )
+            if record.recovery_due_at is not None:
+                active.set(recovery, {"due_at": record.recovery_due_at, "workflow": reference})
+            elif current.recovery_due_at is not None:
+                active.delete(recovery)
             return record
 
         return cast(WorkflowExecutionRecord, update_workflow(transaction))
+
+    def list_due(self, now: datetime, *, limit: int) -> tuple[WorkflowExecutionRecord, ...]:
+        snapshots = (
+            self._client.collection("workflow_recovery")
+            .where(filter=FieldFilter("due_at", "<=", now))
+            .order_by("due_at")
+            .limit(limit)
+            .stream()
+        )
+        records = []
+        for snapshot in snapshots:
+            workflow = snapshot.get("workflow").get()
+            if workflow.exists:
+                record = _workflow(workflow)
+                if record.recovery_due_at is not None and record.recovery_due_at <= now:
+                    records.append(record)
+        return tuple(records)
 
     def record_dead_letter(self, record: DeadLetterRecord) -> DeadLetterRecord:
         reference = self._dead_letter_reference(record.tenant_id, record.dead_letter_id)

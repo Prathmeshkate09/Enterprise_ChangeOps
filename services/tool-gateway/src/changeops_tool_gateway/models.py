@@ -134,6 +134,15 @@ class GatewayExecutionRequest(GatewayModel):
     approval_id: NonEmptyStr | None = None
 
 
+class ApprovalDelivery(GatewayModel):
+    decision: ApprovalRequestRecord
+    due_at: AwareDatetime
+    attempts: int = Field(default=0, ge=0)
+    delivered_at: AwareDatetime | None = None
+    stopped_at: AwareDatetime | None = None
+    last_error_code: NonEmptyStr | None = None
+
+
 class ToolExecutionRecord(GatewayModel):
     execution_id: NonEmptyStr
     tenant_id: NonEmptyStr

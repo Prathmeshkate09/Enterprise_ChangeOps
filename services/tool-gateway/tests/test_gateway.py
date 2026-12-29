@@ -1,15 +1,93 @@
 """Phase 5 HTTP security and acceptance gates."""
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
+from changeops_contracts import ChangeEnvironment, UserRole, calculate_plan_hash
 from changeops_tool_gateway.callback import HttpApprovalCallbackNotifier
 from changeops_tool_gateway.errors import ApprovalCallbackDeliveryError
-from conftest import approve_and_start, authorization, build_intent
+from changeops_tool_gateway.firestore_repository import FirestoreGovernanceRepository
+from changeops_tool_gateway.models import ApprovalRequestRecord, ApprovalRequestStatus
 from fastapi.testclient import TestClient
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.firestore_v1 import Client
+
+from conftest import approve_and_start, authorization, build_intent
 
 CALLBACK_TEST_KEY_MATERIAL = "phase6-callback-test-key-material-32bytes"
+
+
+@pytest.mark.firestore
+def test_firestore_callback_lease_and_single_audit_survive_repository_restart(
+    gateway_stack: dict[str, Any],
+) -> None:
+    project = f"demo-callback-{uuid4().hex[:12]}"
+    repo = FirestoreGovernanceRepository(
+        Client(project=project, credentials=AnonymousCredentials())
+    )
+    fresh = FirestoreGovernanceRepository(
+        Client(project=project, credentials=AnonymousCredentials())
+    )
+    now = datetime.now(UTC)
+    plan = gateway_stack["plan"]
+    approval = ApprovalRequestRecord(
+        approval_id="approval_leased",
+        tenant_id=plan.tenant_id,
+        change_id=plan.change_id,
+        plan_id=plan.plan_id,
+        plan_hash=calculate_plan_hash(plan),
+        plan_version=plan.version,
+        scope=("step_crm",),
+        environment=ChangeEnvironment.SANDBOX,
+        status=ApprovalRequestStatus.PENDING,
+        requested_by="coordinator",
+        requested_at=now,
+        expires_at=now + timedelta(minutes=30),
+        version=1,
+    )
+    repo.create_approval_request(record=approval, plan=plan)
+    decision_time = datetime.now(UTC) + timedelta(seconds=1)
+    decision_args = {
+        "tenant_id": plan.tenant_id,
+        "approval_id": approval.approval_id,
+        "target": ApprovalRequestStatus.APPROVED,
+        "expected_version": 1,
+        "decided_by": "independent_approver",
+        "decided_by_roles": (UserRole.APPROVER,),
+        "comment": "Sandbox approval",
+        "decided_at": decision_time,
+        "enqueue_callback": True,
+    }
+    repo.decide_approval(**decision_args)
+    fresh.decide_approval(**decision_args)
+    assert (
+        sum(
+            row.event_type == "APPROVAL_GRANTED"
+            for row in repo.list_audit(plan.tenant_id, limit=10)
+        )
+        == 1
+    )
+    assert len(fresh.list_due_callbacks(decision_time, limit=10)) == 1
+
+    def claim(adapter: FirestoreGovernanceRepository):
+        return adapter.reserve_callback(plan.tenant_id, approval.approval_id, now=decision_time)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claimed = [result for result in pool.map(claim, (repo, fresh)) if result is not None]
+    assert len(claimed) == 1
+    assert fresh.list_due_callbacks(decision_time, limit=10) == ()
+    later = decision_time + timedelta(minutes=2)
+    reclaimed = fresh.reserve_callback(plan.tenant_id, approval.approval_id, now=later)
+    assert reclaimed is not None and reclaimed.attempts == 2
+    with pytest.raises(RuntimeError, match="reservation is stale"):
+        repo.finish_callback(claimed[0], now=later, error_code=None)
+    fresh.finish_callback(reclaimed, now=later, error_code=None)
+    repo.decide_approval(**decision_args)
+    assert repo.list_due_callbacks(later + timedelta(hours=1), limit=10) == ()
 
 
 def test_missing_authentication_fails_closed(gateway_stack: dict[str, Any]) -> None:
@@ -63,7 +141,9 @@ def test_approval_creation_and_decision_are_safe_to_retry(
     assert approved.json()["version"] == 2
     assert callback_retry.json() == approved.json()
     notifier = gateway_stack["callback_notifier"]
-    assert [record.status.value for record in notifier.records] == ["APPROVED", "APPROVED"]
+    assert [record.status.value for record in notifier.records] == ["APPROVED"]
+    audits = gateway_stack["governance"].list_audit(plan.tenant_id, limit=10)
+    assert sum(event.event_type == "APPROVAL_GRANTED" for event in audits) == 1
 
 
 @pytest.mark.asyncio

@@ -74,7 +74,12 @@ class FleetClient:
         self._service_auth = service_auth or NoopServiceAuthProvider()
 
     async def analyze(
-        self, *, change_id: str, event: ChangeEvent, request_id: str
+        self,
+        *,
+        change_id: str,
+        event: ChangeEvent,
+        request_id: str,
+        revision_feedback: str | None = None,
     ) -> FleetAnalysisResult:
         client = self._client or httpx.AsyncClient(timeout=60)
         close_client = self._client is None
@@ -87,7 +92,11 @@ class FleetClient:
                     "X-Request-ID": request_id,
                     **platform_headers,
                 },
-                json=FleetAnalysisRequest(change_id=change_id, event=event).model_dump(mode="json"),
+                json=FleetAnalysisRequest(
+                    change_id=change_id,
+                    event=event,
+                    revision_feedback=revision_feedback,
+                ).model_dump(mode="json", exclude_none=True),
             )
             if response.status_code >= 400:
                 raise _response_error(response)
@@ -253,6 +262,7 @@ class RestoreResult(SandboxModel):
     snapshot_id: NonEmptyStr
     configuration_hash: Sha256Digest
     restored: bool
+    outcome: Literal["restored", "already_restored", "no_mutation"]
 
 
 class VerificationCheck(SandboxModel):
@@ -317,19 +327,36 @@ class SandboxClient:
             raise DependencyCallError("SNAPSHOT_INVALID_RESPONSE", transient=False) from error
 
     async def restore(
-        self, *, system: str, tenant_id: str, snapshot_id: str, request_id: str
+        self,
+        *,
+        system: str,
+        tenant_id: str,
+        snapshot_id: str,
+        request_id: str,
+        change_id: str,
+        plan_hash: str,
+        idempotency_key: str,
+        expected_configuration_hash: str | None,
     ) -> RestoreResult:
         response = await self._call(
             method="POST",
-            url=f"{self._base_urls[system]}/v1/snapshots/{snapshot_id}/restore",
+            url=f"{self._base_urls[system]}/v1/snapshots/{snapshot_id}/restore-if-owned",
             tenant_id=tenant_id,
             request_id=request_id,
+            payload={
+                "change_id": change_id,
+                "plan_hash": plan_hash,
+                "idempotency_key": idempotency_key,
+                "expected_configuration_hash": expected_configuration_hash,
+            },
         )
         try:
             result = RestoreResult.model_validate(response.json())
         except ValidationError as error:
             raise DependencyCallError("RESTORE_INVALID_RESPONSE", transient=False) from error
-        if not result.restored or result.snapshot_id != snapshot_id:
+        if result.snapshot_id != snapshot_id or result.restored != (
+            result.outcome != "no_mutation"
+        ):
             raise DependencyCallError("RESTORE_NOT_CONFIRMED", transient=False)
         return result
 
@@ -350,21 +377,6 @@ class SandboxClient:
             return output_type.model_validate(response.json())
         except ValidationError as error:
             raise DependencyCallError("VERIFICATION_INVALID_RESPONSE", transient=False) from error
-
-    async def configuration_hash(self, *, system: str, tenant_id: str, request_id: str) -> str:
-        response = await self._call(
-            method="GET",
-            url=f"{self._base_urls[system]}/v1/configuration",
-            tenant_id=tenant_id,
-            request_id=request_id,
-        )
-        try:
-            document = response.json()
-        except ValueError as error:
-            raise DependencyCallError("CONFIGURATION_INVALID_RESPONSE", transient=False) from error
-        if not isinstance(document, dict):
-            raise DependencyCallError("CONFIGURATION_INVALID_RESPONSE", transient=False)
-        return sha256_digest(cast(dict[str, JsonValue], document))
 
     async def _call(
         self,

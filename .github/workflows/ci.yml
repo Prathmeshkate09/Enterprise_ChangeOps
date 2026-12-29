@@ -43,8 +43,21 @@ jobs:
       - name: Lint and type-check
         run: python scripts/tasks.py lint
 
-      - name: Run tests
-        run: python scripts/tasks.py test
+      - name: Start Firestore emulator
+        run: docker compose up -d --wait --wait-timeout 90 firestore-emulator
+
+      - name: Run tests with required Firestore integration
+        env:
+          FIRESTORE_EMULATOR_HOST: 127.0.0.1:8085
+        run: python scripts/tasks.py test --require-firestore
+
+      - name: Show Firestore emulator logs on failure
+        if: failure()
+        run: docker compose logs --no-color firestore-emulator
+
+      - name: Stop Firestore emulator
+        if: always()
+        run: docker compose stop firestore-emulator
 
       - name: Audit locked dependencies
         run: python scripts/tasks.py audit

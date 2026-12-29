@@ -93,7 +93,7 @@ def main() -> None:
         },
     )
     request_json("crm", "POST", "/v1/patches/dry-run", patch_payload("crm"))
-    request_json("crm", "POST", "/v1/patches/apply", patch_payload("crm"))
+    crm_result = request_json("crm", "POST", "/v1/patches/apply", patch_payload("crm"))
     request_json("analytics", "POST", "/v1/admin/transient-failures", {"count": 1})
     transient = request_json(
         "analytics",
@@ -106,7 +106,9 @@ def main() -> None:
         transient["error"]["code"] == "transient_sandbox_failure",
         "Analytics did not return the declared transient error.",
     )
-    request_json("analytics", "POST", "/v1/patches/apply", patch_payload("analytics"))
+    analytics_result = request_json(
+        "analytics", "POST", "/v1/patches/apply", patch_payload("analytics")
+    )
     replay = request_json(
         "analytics",
         "POST",
@@ -114,7 +116,7 @@ def main() -> None:
         patch_payload("analytics"),
     )
     require(replay["replayed"] is True, "Analytics retry was not idempotently replayed.")
-    request_json("support", "POST", "/v1/patches/apply", patch_payload("support"))
+    support_result = request_json("support", "POST", "/v1/patches/apply", patch_payload("support"))
 
     verification_paths = {
         "crm": "/v1/verification/synchronization",
@@ -130,13 +132,23 @@ def main() -> None:
         )
         require(result["passed"] is True, f"{service} verification failed: {result}")
 
-    for service in ("support", "analytics", "crm", "catalog"):
+    for service, applied in (
+        ("support", support_result),
+        ("analytics", analytics_result),
+        ("crm", crm_result),
+    ):
         request_json(
             service,
             "POST",
-            f"/v1/snapshots/{snapshots[service]}/restore",
-            {},
+            f"/v1/snapshots/{snapshots[service]}/restore-if-owned",
+            {
+                "change_id": patch_payload(service)["change_id"],
+                "plan_hash": PLAN_HASH,
+                "idempotency_key": applied["idempotency_key"],
+                "expected_configuration_hash": applied["configuration_hash"],
+            },
         )
+    request_json("catalog", "POST", f"/v1/snapshots/{snapshots['catalog']}/restore", {})
 
     restored_fields = {
         "crm": request_json("crm", "GET", "/v1/configuration")["source_field"],

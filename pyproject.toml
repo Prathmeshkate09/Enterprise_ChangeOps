@@ -36,6 +36,7 @@ members = [
 addopts = "-ra --strict-config --strict-markers"
 cache_dir = ".cache/pytest"
 testpaths = ["enterprise-sandbox/tests", "packages", "services", "tests"]
+markers = ["firestore: requires the loopback Firestore emulator"]
 
 [tool.ruff]
 line-length = 100

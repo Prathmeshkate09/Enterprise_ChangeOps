@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import RLock
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 from changeops_contracts import sha256_digest
@@ -13,6 +14,8 @@ from pydantic import JsonValue
 from changeops_sandbox.errors import (
     ContractVersionNotFoundError,
     PatchConflictError,
+    RestoreConflictError,
+    SandboxError,
     SnapshotNotFoundError,
     TenantScopeError,
     TransientSandboxError,
@@ -24,6 +27,8 @@ from changeops_sandbox.models import (
     CatalogSeed,
     DependencyEdge,
     FieldPatchRequest,
+    GuardedRestoreRequest,
+    GuardedRestoreResult,
     PatchPreview,
     PatchResult,
     ResetResult,
@@ -37,6 +42,14 @@ from changeops_sandbox.models import (
 
 def _new_snapshot_id() -> str:
     return f"snapshot_{uuid4().hex}"
+
+
+@dataclass(frozen=True)
+class PatchReceipt:
+    request: FieldPatchRequest
+    result: PatchResult
+    before_revision: str
+    after_revision: str
 
 
 class ConfigurationStore[ConfigModel: SystemConfiguration]:
@@ -56,7 +69,11 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
         self._configurations: dict[str, ConfigModel] = {}
         self._snapshots: dict[tuple[str, str], SnapshotRecord] = {}
         self._snapshot_tenants: dict[str, str] = {}
-        self._executions: dict[tuple[str, str], PatchResult] = {}
+        self._executions: dict[tuple[str, str], PatchReceipt] = {}
+        self._revisions: dict[str, str] = {}
+        self._snapshot_revisions: dict[tuple[str, str], str] = {}
+        self._restored_revisions: dict[tuple[str, str, str], str] = {}
+        self._cancelled_patches: dict[tuple[str, str], GuardedRestoreRequest] = {}
         self._transient_failures: dict[str, int] = {}
         self._verification_failures: dict[str, int] = {}
 
@@ -77,6 +94,7 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
                 created_at=datetime.now(UTC),
             )
             self._snapshots[(tenant_id, snapshot.snapshot_id)] = snapshot
+            self._snapshot_revisions[(tenant_id, snapshot.snapshot_id)] = self._revisions[tenant_id]
             self._snapshot_tenants[snapshot.snapshot_id] = tenant_id
             return snapshot
 
@@ -97,11 +115,17 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
     def apply(self, tenant_id: str, request: FieldPatchRequest) -> PatchResult:
         key = (tenant_id, request.idempotency_key)
         with self._lock:
+            if key in self._cancelled_patches:
+                raise SandboxError("patch_cancelled", "Rollback closed this patch key.", 409)
             prior = self._executions.get(key)
             if prior is not None:
-                return PatchResult.model_validate(
-                    {**prior.model_dump(mode="python"), "replayed": True}
-                )
+                if prior.request != request:
+                    raise SandboxError(
+                        "idempotency_conflict",
+                        "Patch key is already bound to another request.",
+                        409,
+                    )
+                return prior.result.model_copy(update={"replayed": True})
             remaining_failures = self._transient_failures.get(tenant_id, 0)
             if remaining_failures:
                 self._transient_failures[tenant_id] = remaining_failures - 1
@@ -116,7 +140,8 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
             if "schema_version" in document:
                 document["schema_version"] = int(document["schema_version"]) + 1
             updated = self._model_type.model_validate(document)
-            self._configurations[tenant_id] = updated
+            before_revision = self._revisions[tenant_id]
+            after_revision = uuid4().hex
             updated_json = updated.model_dump(mode="json")
             result = PatchResult(
                 system_id=updated.system_id,
@@ -127,23 +152,61 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
                 configuration_hash=sha256_digest(updated_json),
                 replayed=False,
             )
-            self._executions[key] = result
+            self._configurations[tenant_id] = updated
+            self._revisions[tenant_id] = after_revision
+            self._executions[key] = PatchReceipt(request, result, before_revision, after_revision)
             return result
 
-    def restore(self, tenant_id: str, snapshot_id: str) -> RestoreResult:
+    def restore(
+        self, tenant_id: str, snapshot_id: str, request: GuardedRestoreRequest
+    ) -> GuardedRestoreResult:
         with self._lock:
-            snapshot = self._snapshots.get((tenant_id, snapshot_id))
+            snapshot_key = (tenant_id, snapshot_id)
+            snapshot = self._snapshots.get(snapshot_key)
             if snapshot is None:
                 if snapshot_id in self._snapshot_tenants:
                     raise TenantScopeError
                 raise SnapshotNotFoundError(snapshot_id)
-            restored = self._model_type.model_validate(snapshot.configuration)
-            self._configurations[tenant_id] = restored
-            return RestoreResult(
+            patch_key = (tenant_id, request.idempotency_key)
+            receipt = self._executions.get(patch_key)
+            current_revision = self._revisions[tenant_id]
+            snapshot_revision = self._snapshot_revisions[snapshot_key]
+            restore_key = (tenant_id, snapshot_id, request.idempotency_key)
+            outcome: Literal["restored", "already_restored", "no_mutation"]
+            if receipt is None:
+                if request.expected_configuration_hash is not None:
+                    raise RestoreConflictError
+                previous = self._cancelled_patches.setdefault(patch_key, request)
+                if previous != request or current_revision != snapshot_revision:
+                    raise RestoreConflictError
+                outcome = "no_mutation"
+            else:
+                if (
+                    receipt.request.change_id != request.change_id
+                    or receipt.request.plan_hash != request.plan_hash
+                    or receipt.before_revision != snapshot_revision
+                    or request.expected_configuration_hash
+                    not in (None, receipt.result.configuration_hash)
+                ):
+                    raise RestoreConflictError
+                if self._restored_revisions.get(restore_key) == current_revision:
+                    outcome = "already_restored"
+                elif receipt.after_revision == current_revision:
+                    restored = self._model_type.model_validate(snapshot.configuration)
+                    revision = uuid4().hex
+                    self._configurations[tenant_id] = restored
+                    self._revisions[tenant_id] = revision
+                    self._restored_revisions[restore_key] = revision
+                    self._cancelled_patches[patch_key] = request
+                    outcome = "restored"
+                else:
+                    raise RestoreConflictError
+            return GuardedRestoreResult(
                 system_id=snapshot.system_id,
                 snapshot_id=snapshot_id,
                 configuration_hash=snapshot.configuration_hash,
-                restored=True,
+                restored=outcome != "no_mutation",
+                outcome=outcome,
             )
 
     def inject_transient_failures(
@@ -178,6 +241,7 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
     def reset(self, tenant_id: str) -> ResetResult:
         with self._lock:
             self._configurations[tenant_id] = self._copy_seed()
+            self._revisions[tenant_id] = uuid4().hex
             self._transient_failures.pop(tenant_id, None)
             self._verification_failures.pop(tenant_id, None)
             self._executions = {
@@ -188,7 +252,14 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
             ]
             for snapshot_id in tenant_snapshot_ids:
                 self._snapshots.pop((tenant_id, snapshot_id))
+                self._snapshot_revisions.pop((tenant_id, snapshot_id))
                 self._snapshot_tenants.pop(snapshot_id, None)
+            self._restored_revisions = {
+                key: value for key, value in self._restored_revisions.items() if key[0] != tenant_id
+            }
+            self._cancelled_patches = {
+                key: value for key, value in self._cancelled_patches.items() if key[0] != tenant_id
+            }
             return ResetResult(tenant_id=tenant_id, reset=True)
 
     def _get_unlocked(self, tenant_id: str) -> ConfigModel:
@@ -196,6 +267,7 @@ class ConfigurationStore[ConfigModel: SystemConfiguration]:
         if configuration is None:
             configuration = self._copy_seed()
             self._configurations[tenant_id] = configuration
+            self._revisions[tenant_id] = uuid4().hex
         return configuration
 
     def _copy_seed(self) -> ConfigModel:

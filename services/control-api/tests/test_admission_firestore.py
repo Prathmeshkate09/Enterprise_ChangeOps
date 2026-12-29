@@ -1,6 +1,5 @@
 """Run only against an explicitly configured loopback emulator and unique test project."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -20,12 +19,8 @@ from google.auth.credentials import AnonymousCredentials
 from google.cloud import firestore
 
 
+@pytest.mark.firestore
 def test_firestore_admission_survives_restart_and_serializes_redemption() -> None:
-    host = os.environ.get("FIRESTORE_EMULATOR_HOST", "")
-    if not host:
-        pytest.skip("FIRESTORE_EMULATOR_HOST is not configured")
-    if not host.startswith(("127.0.0.1:", "localhost:")):
-        pytest.fail("Admission integration test requires a loopback emulator")
     project = f"demo-admission-{uuid4().hex[:16]}"
 
     def fresh() -> AdmissionService:

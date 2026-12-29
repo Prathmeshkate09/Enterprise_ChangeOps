@@ -26,14 +26,23 @@ def event_key(event: ChangeEvent) -> str:
     ).removeprefix("sha256:")
 
 
+PUBLISH_LEASE = timedelta(seconds=30)
+
+
+def retry_delay(attempt: int) -> timedelta:
+    return timedelta(seconds=min(300, 2 ** min(attempt, 9)))
+
+
 class EventInboxRepository(Protocol):
     def check_ready(self) -> None: ...
 
     def accept(self, *, event: ChangeEvent, change_id: str, now: datetime) -> InboxAcceptance: ...
 
     def reserve_publish(
-        self, *, tenant_id: str, key: str, now: datetime
+        self, *, tenant_id: str, key: str, now: datetime, expected_version: int | None = None
     ) -> EventInboxRecord | None: ...
+
+    def list_due(self, now: datetime, *, limit: int) -> tuple[EventInboxRecord, ...]: ...
 
     def mark_published(
         self,
@@ -59,6 +68,7 @@ class EventInboxRepository(Protocol):
 class InMemoryEventInboxRepository:
     def __init__(self) -> None:
         self._records: dict[tuple[str, str], EventInboxRecord] = {}
+        self._due: dict[tuple[str, str], datetime] = {}
         self._lock = RLock()
 
     def check_ready(self) -> None:
@@ -90,17 +100,32 @@ class InMemoryEventInboxRepository:
                 version=1,
             )
             self._records[storage_key] = record
+            self._due[storage_key] = now
             return InboxAcceptance(record=record, replayed=False)
 
+    def list_due(self, now: datetime, *, limit: int) -> tuple[EventInboxRecord, ...]:
+        with self._lock:
+            keys = sorted(self._due, key=self._due.__getitem__)
+            return tuple(self._records[key] for key in keys if self._due[key] <= now)[:limit]
+
     def reserve_publish(
-        self, *, tenant_id: str, key: str, now: datetime
+        self, *, tenant_id: str, key: str, now: datetime, expected_version: int | None = None
     ) -> EventInboxRecord | None:
         with self._lock:
             current = self._records[(tenant_id, key)]
-            if current.status is InboxStatus.PUBLISHED:
+            if self._due.get((tenant_id, key), now) > now or (
+                expected_version is not None and current.version != expected_version
+            ):
                 return None
-            if current.status is InboxStatus.PUBLISHING and current.updated_at > now - timedelta(
-                seconds=30
+            if current.status not in {
+                InboxStatus.PENDING,
+                InboxStatus.PUBLISH_FAILED,
+                InboxStatus.PUBLISHING,
+            }:
+                return None
+            if (
+                current.status is InboxStatus.PUBLISHING
+                and current.updated_at > now - PUBLISH_LEASE
             ):
                 return None
             updated = EventInboxRecord.model_validate(
@@ -114,6 +139,7 @@ class InMemoryEventInboxRepository:
                 }
             )
             self._records[(tenant_id, key)] = updated
+            self._due[(tenant_id, key)] = now + PUBLISH_LEASE
             return updated
 
     def mark_published(
@@ -180,4 +206,8 @@ class InMemoryEventInboxRepository:
                 }
             )
             self._records[(tenant_id, key)] = updated
+            if status is InboxStatus.PUBLISHED:
+                self._due.pop((tenant_id, key))
+            else:
+                self._due[(tenant_id, key)] = now + retry_delay(updated.publish_attempts)
             return updated

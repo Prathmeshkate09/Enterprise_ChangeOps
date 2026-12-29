@@ -133,6 +133,15 @@ python scripts/tasks.py build
 python scripts/tasks.py smoke
 ```
 
+GitHub CI starts the Firestore emulator and requires the integration tests to pass.
+To run the same gate locally in PowerShell:
+
+```powershell
+docker compose up -d --wait --wait-timeout 90 firestore-emulator
+$env:FIRESTORE_EMULATOR_HOST = "127.0.0.1:8085"
+python scripts/tasks.py test --require-firestore
+```
+
 Run both primary development services until interrupted:
 
 ```powershell

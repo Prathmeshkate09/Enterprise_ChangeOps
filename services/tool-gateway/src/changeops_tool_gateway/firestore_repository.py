@@ -17,7 +17,7 @@ from changeops_contracts import (
     sha256_digest,
 )
 from google.cloud import firestore
-from google.cloud.firestore_v1 import Client
+from google.cloud.firestore_v1 import Client, FieldFilter
 from google.cloud.firestore_v1.base_document import DocumentSnapshot
 from pydantic import BaseModel, JsonValue
 
@@ -28,13 +28,21 @@ from changeops_tool_gateway.errors import (
     GatewayNotFoundError,
 )
 from changeops_tool_gateway.models import (
+    ApprovalDelivery,
     ApprovalRequestRecord,
     ApprovalRequestStatus,
     ExecutionReservation,
     ToolExecutionRecord,
     ToolExecutionStatus,
 )
-from changeops_tool_gateway.repository import same_approval_decision, same_approval_request
+from changeops_tool_gateway.repository import (
+    CALLBACK_LEASE,
+    callback_key,
+    decision_audit,
+    finish_delivery,
+    same_approval_decision,
+    same_approval_request,
+)
 
 _DOCUMENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,511}$")
 
@@ -168,6 +176,7 @@ class FirestoreGovernanceRepository:
         decided_by_roles: tuple[UserRole, ...],
         comment: str,
         decided_at: datetime,
+        enqueue_callback: bool,
     ) -> ApprovalRequestRecord:
         index_reference = self._approval_index_reference(tenant_id, approval_id)
         transaction = self._client.transaction()
@@ -194,6 +203,15 @@ class FirestoreGovernanceRepository:
                     decided_by_roles=decided_by_roles,
                     comment=comment,
                 ):
+                    if enqueue_callback:
+                        delivery = self._callback_reference(tenant_id, approval_id)
+                        if not delivery.get(transaction=active_transaction).exists:
+                            active_transaction.create(
+                                delivery,
+                                self._callback_document(
+                                    ApprovalDelivery(decision=current, due_at=decided_at)
+                                ),
+                            )
                     return current
                 raise GatewayConflictError("Approval request already has a final decision.")
             if current.version != expected_version:
@@ -217,6 +235,22 @@ class FirestoreGovernanceRepository:
                     "version": current.version + 1,
                 }
             )
+            if enqueue_callback:
+                active_transaction.create(
+                    self._callback_reference(tenant_id, approval_id),
+                    self._callback_document(ApprovalDelivery(decision=updated, due_at=decided_at)),
+                )
+            audit = decision_audit(updated)
+            audit_document = audit.model_dump(mode="json")
+            audit_document["created_at"] = firestore.SERVER_TIMESTAMP
+            active_transaction.create(
+                self._audit_reference(audit.tenant_id, audit.change_id, audit.audit_event_id),
+                audit_document,
+            )
+            active_transaction.create(
+                self._audit_index_reference(audit.tenant_id, audit.audit_event_id),
+                audit_document,
+            )
             active_transaction.set(
                 reference,
                 _approval_document(updated, server_requested_at=False),
@@ -228,6 +262,83 @@ class FirestoreGovernanceRepository:
             return updated
 
         return cast(ApprovalRequestRecord, decide(transaction))
+
+    def list_due_callbacks(self, now: datetime, *, limit: int) -> tuple[ApprovalDelivery, ...]:
+        jobs = (
+            self._client.collection("approval_callback_outbox")
+            .where(filter=FieldFilter("due_at", "<=", now))
+            .order_by("due_at")
+            .limit(limit)
+            .stream()
+        )
+        return tuple(self._callback_from_snapshot(job) for job in jobs)
+
+    def reserve_callback(
+        self, tenant_id: str, approval_id: str, *, now: datetime
+    ) -> ApprovalDelivery | None:
+        reference = self._callback_reference(tenant_id, approval_id)
+
+        @firestore.transactional
+        def reserve(transaction: Any) -> ApprovalDelivery | None:
+            snapshot = reference.get(transaction=transaction)
+            if not snapshot.exists:
+                return None
+            current = self._callback_from_snapshot(snapshot)
+            if (
+                current.delivered_at is not None
+                or current.stopped_at is not None
+                or current.due_at > now
+            ):
+                return None
+            updated = current.model_copy(
+                update={
+                    "attempts": current.attempts + 1,
+                    "due_at": now + CALLBACK_LEASE,
+                }
+            )
+            transaction.set(reference, self._callback_document(updated))
+            return updated
+
+        return cast(ApprovalDelivery | None, reserve(self._client.transaction()))
+
+    def finish_callback(
+        self, delivery: ApprovalDelivery, *, now: datetime, error_code: str | None
+    ) -> None:
+        reference = self._callback_reference(
+            delivery.decision.tenant_id, delivery.decision.approval_id
+        )
+
+        @firestore.transactional
+        def finish(transaction: Any) -> None:
+            current = self._callback_from_snapshot(reference.get(transaction=transaction))
+            if current != delivery:
+                raise RuntimeError("Approval callback reservation is stale.")
+            transaction.set(
+                reference, self._callback_document(finish_delivery(current, now, error_code))
+            )
+
+        finish(self._client.transaction())
+
+    def _callback_reference(self, tenant_id: str, approval_id: str) -> Any:
+        return self._client.collection("approval_callback_outbox").document(
+            callback_key(tenant_id, approval_id)
+        )
+
+    @staticmethod
+    def _callback_document(delivery: ApprovalDelivery) -> dict[str, Any]:
+        document = delivery.model_dump(mode="json", exclude={"due_at"})
+        if delivery.delivered_at is None and delivery.stopped_at is None:
+            document["due_at"] = delivery.due_at
+        return document
+
+    @staticmethod
+    def _callback_from_snapshot(snapshot: Any) -> ApprovalDelivery:
+        document = snapshot.to_dict()
+        if document is None:
+            raise RuntimeError("Approval callback outbox record is missing.")
+        if "due_at" not in document:
+            document["due_at"] = document["delivered_at"] or document["stopped_at"]
+        return ApprovalDelivery.model_validate(document)
 
     def reserve_execution(
         self,
